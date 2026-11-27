@@ -1,0 +1,15 @@
+# /etc/logrotate.d/tinybotd - rotate the decisions file (counts and hashes only, no IP/UA/paths).
+# tinybotd reopens its output on SIGHUP. The state file and the salt are NOT rotated.
+/var/log/tinybot/decisions.jsonl {
+    weekly
+    rotate 8
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0640 tinybot adm
+    sharedscripts
+    postrotate
+        /bin/systemctl kill -s HUP tinybotd.service >/dev/null 2>&1 || true
+    endscript
+}

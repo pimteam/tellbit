@@ -1,0 +1,5 @@
+Hugging Face model repository "tellbit" (Kiboko Labs namespace):
+  README.md                  = huggingface/README.md (the model card with YAML front matter; regenerate it from MODEL_CARD.md when the card changes)
+  tellbit-v1-k5.txt, thresholds.json, path-table-v2.tsv   = model/
+  LICENSE                    = LICENSE
+Code lives in the GitHub repository; the card links to it.

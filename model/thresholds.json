@@ -1,0 +1,11 @@
+{
+  "model": "tellbit-v1",
+  "k": 5,
+  "flag": 0.9579,
+  "watch": 0.3754,
+  "flag_false_positive_rate": 0.001,
+  "watch_false_positive_rate": 0.01,
+  "calibration": "out-of-fold by host group on the operator's shared server (53 sites, 30 days)",
+  "score": "probability that the session is a scanner / brute-force bot, from its first k requests",
+  "path_table": "path-table-v2.tsv"
+}

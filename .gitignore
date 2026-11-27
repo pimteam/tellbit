@@ -1,0 +1,6 @@
+private/
+venv/
+__pycache__/
+*.pyc
+c/build/
+c/build-san/

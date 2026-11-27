@@ -1,0 +1,77 @@
+# Example systemd unit for tinybotd (shadow mode). Adjust the paths and the log format.
+#
+# One-time setup on the server (as root):
+#   useradd --system --no-create-home --shell /usr/sbin/nologin --groups adm tinybot
+#   install -d /opt/tinybot /opt/tinybot/bin
+#   install -m 755 build/tinybotd /opt/tinybot/bin/tinybotd
+#   # copy model/ (tellbit-v1-k5.txt), path-table-v2.tsv (hashed; v1 with path strings is still read) and a server-names.txt (one host name
+#   # per line, e.g. example.org and www.example.org) to /opt/tinybot/ (model files in /opt/tinybot/model/)
+#   install -m 644 tinybotd.service /etc/systemd/system/tinybotd.service
+#   systemctl daemon-reload && systemctl enable --now tinybotd
+#
+# `adm` can read the nginx logs on Debian (/var/log/nginx/*.log are root/www-data:adm 640).
+# The state lives in /var/lib/tinybot, the decisions in /var/log/tinybot/decisions.jsonl.
+# Decisions never contain IPs, user agents or paths; "offset" points into the log on this server.
+
+[Unit]
+Description=tinybotd - Tiny Bot Behavior Detector (shadow mode: logs decisions, never acts on traffic)
+After=nginx.service
+Documentation=file:///opt/tinybot/README.md
+
+[Service]
+Type=simple
+User=tinybot
+Group=tinybot
+SupplementaryGroups=adm
+
+# --replay-rotated: at start read access.log.N.gz ... access.log.1 and access.log from its start
+# (lines older than a loaded state are skipped), so host-local counters are warm after a restart.
+# Limits: the code defaults are 3000 paths per host, 256 unknown host groups, 200000 sessions.
+# Measured worst cases with these defaults (synthetic flood, one process each): 269 MB with 300
+# rotating hosts of unique paths and ~160 MB with 200000 open sessions, which does not fit into
+# MemoryMax=256M when both happen. 64 unknown host groups and 100000 sessions measured at
+# 122 MB / 90 MB, so both together stay under 256 MB; they are set explicitly here.
+ExecStart=/opt/tinybot/bin/tinybotd \
+    --log /var/log/nginx/access.log --format extended \
+    --model /opt/tinybot/model/tellbit-v1-k5.txt \
+    --path-table /opt/tinybot/model/path-table-v2.tsv \
+    --server-names /opt/tinybot/server-names.txt \
+    --k 5 --window-days 30 --max-paths 3000 --max-unknown-hosts 64 --max-sessions 100000 \
+    --flag-threshold 0.9579 --watch-threshold 0.3754 \
+    --salt-file /var/lib/tinybot/salt \
+    --state /var/lib/tinybot/state.bin --state-interval 300 \
+    --out /var/log/tinybot/decisions.jsonl \
+    --replay-rotated --follow
+
+# SIGTERM saves the state and exits; SIGHUP reopens the output file (logrotate postrotate).
+ExecReload=/bin/kill -HUP $MAINPID
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=10
+Nice=10
+MemoryMax=256M
+
+StateDirectory=tinybot
+LogsDirectory=tinybot
+
+# Hardening: no network, read-only system, nothing but its own state and log directories.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+
+[Install]
+WantedBy=multi-user.target

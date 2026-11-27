@@ -1,0 +1,448 @@
+/* tinybotd - shadow-mode daemon around libtinybot.
+ *
+ * Reads an nginx access log (extended or timed format), keeps the streaming state, and writes
+ * one JSON line per decision:
+ *   {"time":<k-th request>,"start":<1st request>,"k":5,"host":"<host group>","log":"<file>",
+ *    "offset":<byte offset of the k-th request line in that file>,"session":"<hash>",
+ *    "actor":"<salted hash of the IP only>","declared_bot":0|1,"score":0.123456,"level":"flag"|"watch"|"none"}
+ * declared_bot is a label (the user agent contains bot / crawl / spider / slurp / +http); it never
+ * changes the level.
+ * level = flag when score >= --flag-threshold (default 0.9579, FPR 0.1% of model E at k = 5),
+ * watch when score >= --watch-threshold (default 0.3754, FPR 1%). It never acts on traffic and
+ * never prints raw IPs, user agents or paths (the offset points into the log on the server).
+ *
+ * State is saved atomically on SIGTERM/SIGINT/exit and every --state-interval seconds, and
+ * loaded at start if present; lines older than the loaded state are skipped on replay.
+ * --replay-rotated reads LOG.N.gz / LOG.N (oldest first) and LOG from its start before
+ * following, so a restart or a first start has warm host-local counters.
+ */
+#define _POSIX_C_SOURCE 200809L
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <math.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "tinybot.h"
+
+#define DEFAULT_FLAG_THRESHOLD 0.9579
+#define DEFAULT_WATCH_THRESHOLD 0.3754
+#define MAX_ROTATED 99
+/* a line longer than 1 MiB is handed over as 1 MiB + 1 bytes: the library rejects it (bad line) */
+#define MAX_LINE_BUF ((1u << 20) + 1)
+
+static volatile sig_atomic_t g_stop = 0, g_hup = 0;
+static void on_signal(int s) { (void)s; g_stop = 1; }
+static void on_hup(int s) { (void)s; g_hup = 1; }
+
+static char *read_file(const char *path, size_t *n) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "tinybotd: cannot open %s: %s\n", path, strerror(errno)); return NULL; }
+    size_t cap = 1 << 16, len = 0;
+    char *b = malloc(cap);
+    size_t got;
+    while (b && (got = fread(b + len, 1, cap - len, f)) > 0) {
+        len += got;
+        if (len == cap) {
+            char *nb = realloc(b, cap * 2);
+            if (!nb) { free(b); b = NULL; break; }
+            b = nb; cap *= 2;
+        }
+    }
+    fclose(f);
+    if (!b) return NULL;
+    *n = len;
+    return b;
+}
+
+static int save_state(const tb *t, const char *path) {
+    size_t need = tb_save_state(t, NULL, 0);
+    if (!need) return -1;
+    uint8_t *buf = malloc(need);
+    if (!buf) return -1;
+    if (tb_save_state(t, buf, need) != need) { free(buf); return -1; }
+    char tmp[4096];
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "wb");
+    int ok = f && fwrite(buf, 1, need, f) == need && fflush(f) == 0 && fsync(fileno(f)) == 0;
+    if (f) fclose(f);
+    free(buf);
+    if (!ok || rename(tmp, path) != 0) { unlink(tmp); return -1; }
+    return 0;
+}
+
+/* The hash seed is a secret: with a known seed the "actor" hash of an IPv4 address can be
+ * reversed by trying every address. --salt-file keeps 16 random bytes (mode 0600), created from
+ * /dev/urandom on the first start. */
+static int load_salt(const char *path, uint64_t salt[2]) {
+    unsigned char b[16];
+    FILE *f = fopen(path, "rb");
+    if (f) {
+        size_t n = fread(b, 1, sizeof b, f);
+        fclose(f);
+        if (n != sizeof b) { fprintf(stderr, "tinybotd: salt file %s must hold 16 bytes\n", path); return -1; }
+        struct stat st;
+        if (stat(path, &st) == 0 && (st.st_mode & 077))
+            fprintf(stderr, "tinybotd: warning: %s is readable by others (use mode 0600)\n", path);
+    } else {
+        FILE *r = fopen("/dev/urandom", "rb");
+        if (!r || fread(b, 1, sizeof b, r) != sizeof b) { if (r) fclose(r); fputs("tinybotd: cannot read /dev/urandom\n", stderr); return -1; }
+        fclose(r);
+        char tmp[4096];
+        snprintf(tmp, sizeof tmp, "%s.tmp", path);
+        unlink(tmp);
+        int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (fd < 0 || write(fd, b, sizeof b) != (ssize_t)sizeof b || fsync(fd) != 0 || close(fd) != 0 ||
+            rename(tmp, path) != 0) {
+            fprintf(stderr, "tinybotd: cannot create salt file %s: %s\n", path, strerror(errno));
+            return -1;
+        }
+        fprintf(stderr, "tinybotd: created salt file %s\n", path);
+    }
+    memcpy(&salt[0], b, 8);
+    memcpy(&salt[1], b + 8, 8);
+    return 0;
+}
+
+/* ---- log sources: plain files, or `gzip -dc` for *.gz (no shell, no zlib dependency) ---- */
+typedef struct { FILE *f; pid_t pid; const char *name; } Src;
+
+static const char *base_name(const char *p) {
+    const char *s = strrchr(p, '/');
+    return s ? s + 1 : p;
+}
+static int ends_gz(const char *p) {
+    size_t n = strlen(p);
+    return n > 3 && !strcmp(p + n - 3, ".gz");
+}
+static int src_open(Src *s, const char *path) {
+    s->f = NULL; s->pid = 0; s->name = base_name(path);
+    if (!ends_gz(path)) {
+        s->f = fopen(path, "rb");
+        if (!s->f) fprintf(stderr, "tinybotd: cannot open %s: %s\n", path, strerror(errno));
+        return s->f ? 0 : -1;
+    }
+    int fd[2];
+    if (pipe(fd) != 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) { close(fd[0]); close(fd[1]); return -1; }
+    if (pid == 0) {
+        dup2(fd[1], 1);
+        close(fd[0]); close(fd[1]);
+        execlp("gzip", "gzip", "-dc", "--", path, (char *)NULL);
+        _exit(127);
+    }
+    close(fd[1]);
+    s->f = fdopen(fd[0], "rb");
+    s->pid = pid;
+    if (!s->f) { close(fd[0]); waitpid(pid, NULL, 0); return -1; }
+    return 0;
+}
+static int src_close(Src *s) {
+    int rc = 0;
+    if (s->f) fclose(s->f);
+    if (s->pid) {
+        int st = 0;
+        waitpid(s->pid, &st, 0);
+        rc = (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : -1;
+    }
+    s->f = NULL; s->pid = 0;
+    return rc;
+}
+
+/* ---- decision output ---- */
+typedef struct {
+    tb *t;
+    FILE *out;
+    int format;
+    double flag_thr, watch_thr;
+    unsigned long long decisions, flagged, watched;
+} Ctx;
+
+static void json_str(FILE *out, const char *s) { /* ASCII-safe JSON string body */
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p == '"' || *p == '\\') fprintf(out, "\\%c", *p);
+        else if (*p < 0x20 || *p >= 0x7f) fprintf(out, "\\u%04x", *p);
+        else fputc(*p, out);
+    }
+}
+
+static void handle_line(Ctx *c, const char *line, size_t len, uint64_t offset, const char *logname) {
+    tb_decision d;
+    if (tb_observe(c->t, c->format, line, len, &d) != 1) return;
+    c->decisions++;
+    const char *level = "none";
+    if (!isnan(d.score) && d.score >= c->flag_thr) { level = "flag"; c->flagged++; }
+    else if (!isnan(d.score) && d.score >= c->watch_thr) { level = "watch"; c->watched++; }
+    fprintf(c->out, "{\"time\":%lld,\"start\":%lld,\"k\":%d,\"host\":\"", (long long)d.time,
+            (long long)d.start, d.k);
+    json_str(c->out, d.host_group);
+    fprintf(c->out, "\",\"log\":\"");
+    json_str(c->out, logname);
+    fprintf(c->out, "\",\"offset\":%" PRIu64 ",\"session\":\"%016" PRIx64 "%016" PRIx64
+                    "\",\"actor\":\"%016" PRIx64 "%016" PRIx64 "\",\"declared_bot\":%d,\"score\":%.6f,\"level\":\"%s\"}\n",
+            offset, d.session[0], d.session[1], d.actor[0], d.actor[1], d.declared_bot ? 1 : 0, d.score, level);
+    fflush(c->out);
+}
+
+/* Reads a source to its end (replay). Returns 0, or -1 when the source failed. */
+static int read_all(Ctx *c, Src *s) {
+    size_t cap = 1 << 16, len = 0;
+    char *line = malloc(cap);
+    if (!line) return -1;
+    uint64_t pos = 0, line_start = 0;
+    int ch;
+    while (!g_stop && (ch = getc_unlocked(s->f)) != EOF) {
+        pos++;
+        if (ch != '\n') {
+            if (len < MAX_LINE_BUF) {
+                if (len + 1 >= cap) {
+                    char *nl = realloc(line, cap * 2);
+                    if (!nl) { free(line); return -1; }
+                    line = nl; cap *= 2;
+                }
+                line[len++] = (char)ch;
+            }
+            continue;
+        }
+        handle_line(c, line, len, line_start, s->name);
+        len = 0;
+        line_start = pos;
+    }
+    free(line);
+    return 0;
+}
+
+static int rotated_path(const char *log, int n, char *out, size_t cap) {
+    struct stat st;
+    snprintf(out, cap, "%s.%d", log, n);
+    if (stat(out, &st) == 0 && S_ISREG(st.st_mode)) return 1;
+    snprintf(out, cap, "%s.%d.gz", log, n);
+    return stat(out, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static void print_stats(const tb *t, const Ctx *c, const char *what) {
+    tb_stats s;
+    tb_get_stats(t, &s);
+    fprintf(stderr, "tinybotd: %s lines %" PRIu64 " unparsable %" PRIu64 " skipped %" PRIu64
+            " decisions %llu flag %llu watch %llu | hosts %" PRIu64 " (unknown %" PRIu64 ") paths %"
+            PRIu64 " buckets %" PRIu64 " open sessions %" PRIu64 " | evicted paths %" PRIu64
+            " sessions %" PRIu64 " hosts %" PRIu64 " released %" PRIu64 " overflow lines %" PRIu64
+            " alloc failures %" PRIu64 "\n", what, s.lines, s.bad_lines, s.skipped_lines,
+            c->decisions, c->flagged, c->watched, s.host_groups, s.unknown_hosts, s.path_states,
+            s.buckets, s.open_sessions, s.evicted, s.sessions_evicted, s.hosts_evicted,
+            s.hosts_released, s.overflow_lines, s.alloc_failures);
+}
+
+static void usage(void) {
+    fputs("usage: tinybotd --log FILE (--model-dir DIR | --model FILE) --path-table FILE --server-names FILE\n"
+          "  (--model-dir: DIR/lgbm-E-k<k>.txt per k; --model FILE: one model file, k = 5 only)\n"
+          "  [--format extended|timed] [--k N]... [--window-days 30] [--max-paths 3000]\n"
+          "  [--max-unknown-hosts 256] [--max-sessions 200000]   (0 = unlimited)\n"
+          "  [--flag-threshold 0.9579] [--watch-threshold 0.3754] [--threshold = --flag-threshold]\n"
+          "  [--state FILE] [--state-interval SEC] [--stats-interval SEC] [--out FILE|-]\n"
+          "  [--replay-rotated] [--follow] [--from-start]\n"
+          "  [--salt-file FILE (16 secret random bytes, created if missing) | --salt-seed N (tests only)]\n"
+          "SIGHUP reopens --out (logrotate); SIGTERM/SIGINT save the state and exit.\n", stderr);
+}
+
+int main(int argc, char **argv) {
+    const char *log = NULL, *model_dir = NULL, *model_file = NULL, *table = NULL, *names = NULL, *state = NULL, *outp = "-",
+               *salt_file = NULL;
+    int format = TB_FMT_EXTENDED, follow = 0, from_start = 0, replay = 0, state_interval = 300,
+        stats_interval = 3600, k_given = 0;
+    double flag_thr = DEFAULT_FLAG_THRESHOLD, watch_thr = DEFAULT_WATCH_THRESHOLD;
+    unsigned long long seed = 20261123ULL;
+    tb_config cfg;
+    tb_config_default(&cfg);
+    cfg.n_prefix = 0;
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+#define NEXT() (++i < argc ? argv[i] : (usage(), exit(2), (char *)0))
+        if (!strcmp(a, "--log")) log = NEXT();
+        else if (!strcmp(a, "--model-dir")) model_dir = NEXT();
+        else if (!strcmp(a, "--model")) model_file = NEXT();
+        else if (!strcmp(a, "--path-table")) table = NEXT();
+        else if (!strcmp(a, "--server-names")) names = NEXT();
+        else if (!strcmp(a, "--state")) state = NEXT();
+        else if (!strcmp(a, "--out")) outp = NEXT();
+        else if (!strcmp(a, "--format")) {
+            const char *f = NEXT();
+            if (!strcmp(f, "extended")) format = TB_FMT_EXTENDED;
+            else if (!strcmp(f, "timed")) format = TB_FMT_TIMED;
+            else { usage(); return 2; }
+        } else if (!strcmp(a, "--k")) {
+            if (cfg.n_prefix >= TB_MAX_PREFIX) { usage(); return 2; }
+            cfg.prefix[cfg.n_prefix++] = (uint32_t)atoi(NEXT());
+            k_given = 1;
+        } else if (!strcmp(a, "--window-days")) cfg.window_days = atoi(NEXT());
+        else if (!strcmp(a, "--max-paths")) cfg.max_paths_per_host = (uint32_t)atoi(NEXT());
+        else if (!strcmp(a, "--max-unknown-hosts")) cfg.max_unknown_hosts = (uint32_t)atoi(NEXT());
+        else if (!strcmp(a, "--max-sessions")) cfg.max_sessions = (uint32_t)atoi(NEXT());
+        else if (!strcmp(a, "--threshold") || !strcmp(a, "--flag-threshold")) flag_thr = atof(NEXT());
+        else if (!strcmp(a, "--watch-threshold")) watch_thr = atof(NEXT());
+        else if (!strcmp(a, "--state-interval")) state_interval = atoi(NEXT());
+        else if (!strcmp(a, "--stats-interval")) stats_interval = atoi(NEXT());
+        else if (!strcmp(a, "--salt-seed")) seed = strtoull(NEXT(), NULL, 10);
+        else if (!strcmp(a, "--salt-file")) salt_file = NEXT();
+        else if (!strcmp(a, "--replay-rotated")) replay = 1;
+        else if (!strcmp(a, "--follow")) follow = 1;
+        else if (!strcmp(a, "--from-start")) from_start = 1;
+        else { usage(); return 2; }
+    }
+    if (!log || (!model_dir == !model_file) || !table || !names) { usage(); return 2; }
+    if (!k_given) { cfg.n_prefix = 1; cfg.prefix[0] = 5; }
+    if (model_file && (cfg.n_prefix != 1 || cfg.prefix[0] != 5)) {
+        fputs("tinybotd: --model FILE serves k = 5 only; use --model-dir for other prefix lengths\n", stderr);
+        return 2;
+    }
+    cfg.salt[0] = seed; cfg.salt[1] = seed ^ 0x5bd1e995ULL;
+    if (salt_file && load_salt(salt_file, cfg.salt) != 0) return 1;
+    tb *t = tb_new(&cfg);
+    if (!t) { fputs("tinybotd: invalid configuration\n", stderr); return 2; }
+
+    size_t n;
+    char *txt = read_file(names, &n);
+    if (!txt || tb_set_server_names(t, txt, n)) { fputs("tinybotd: bad server names\n", stderr); return 1; }
+    free(txt);
+    if (!(txt = read_file(table, &n)) || tb_load_path_table(t, txt, n)) { fputs("tinybotd: bad path table\n", stderr); return 1; }
+    free(txt);
+    for (uint32_t i = 0; i < cfg.n_prefix; i++) {
+        char path[4096];
+        if (model_file) snprintf(path, sizeof path, "%s", model_file);
+        else snprintf(path, sizeof path, "%s/lgbm-E-k%u.txt", model_dir, cfg.prefix[i]);
+        if (!(txt = read_file(path, &n)) || tb_load_model(t, (int)cfg.prefix[i], txt, n)) {
+            fprintf(stderr, "tinybotd: cannot load model %s\n", path);
+            return 1;
+        }
+        free(txt);
+    }
+    if (state && access(state, R_OK) == 0) {
+        uint8_t *buf = (uint8_t *)read_file(state, &n);
+        int lrc = buf ? tb_load_state(t, buf, n) : TB_E_NOMEM;
+        free(buf);
+        if (lrc != TB_OK) {
+            /* older format, other seed or damaged: keep it aside and start empty (replay refills the
+             * counters) instead of dying in a restart loop */
+            char bad[4096];
+            snprintf(bad, sizeof bad, "%s.bad", state);
+            if (rename(state, bad) != 0) unlink(state);
+            fprintf(stderr, "tinybotd: warning: cannot use state %s (code %d), moved to %s, starting empty\n", state, lrc, bad);
+        } else {
+            int64_t last;
+            if (tb_last_time(t, &last)) tb_set_floor(t, last - 1); /* replay: lines before the state are skipped */
+            fprintf(stderr, "tinybotd: state loaded from %s\n", state);
+        }
+    }
+
+    FILE *out = strcmp(outp, "-") ? fopen(outp, "a") : stdout;
+    if (!out) { fprintf(stderr, "tinybotd: cannot open %s\n", outp); return 1; }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_signal;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+    sa.sa_handler = on_hup; /* SIGHUP: reopen the output file (logrotate) */
+    sigaction(SIGHUP, &sa, NULL);
+
+    Ctx ctx = {t, out, format, flag_thr, watch_thr, 0, 0, 0};
+    int rc = 0;
+
+    if (replay) { /* oldest rotated file first */
+        char path[4096];
+        for (int i = MAX_ROTATED; i >= 1 && !g_stop; i--) {
+            if (!rotated_path(log, i, path, sizeof path)) continue;
+            Src s;
+            if (src_open(&s, path) != 0) { rc = 1; continue; }
+            int r = read_all(&ctx, &s);
+            if (src_close(&s) != 0 || r != 0) { fprintf(stderr, "tinybotd: error reading %s\n", path); rc = 1; }
+            fprintf(stderr, "tinybotd: replayed %s\n", path);
+        }
+    }
+
+    FILE *in = fopen(log, "rb");
+    if (!in) { fprintf(stderr, "tinybotd: cannot open %s: %s\n", log, strerror(errno)); return 1; }
+    struct stat st;
+    fstat(fileno(in), &st);
+    ino_t inode = st.st_ino;
+    const char *logname = base_name(log);
+    if (follow && !from_start && !replay) fseek(in, 0, SEEK_END);
+    uint64_t pos = (uint64_t)ftell(in), line_start = pos;
+
+    size_t cap = 1 << 16, len = 0;
+    char *line = malloc(cap);
+    if (!line) return 1;
+    time_t last_save = time(NULL), last_stat = last_save, last_stats = last_save;
+    while (!g_stop) {
+        int c = getc_unlocked(in);
+        if (c == EOF) {
+            clearerr(in);
+            if (!follow) break;
+            nanosleep(&(struct timespec){0, 200000000L}, NULL);
+            if (g_hup) {
+                g_hup = 0;
+                if (out != stdout) {
+                    FILE *no = fopen(outp, "a");
+                    if (no) { fclose(out); out = no; ctx.out = no; }
+                    else fprintf(stderr, "tinybotd: cannot reopen %s\n", outp);
+                }
+            }
+            time_t now = time(NULL);
+            struct stat cur;
+            if (now != last_stat && stat(log, &cur) == 0) { /* rotation / truncation */
+                last_stat = now;
+                if (cur.st_ino != inode || (off_t)cur.st_size < ftello(in)) {
+                    FILE *nf = fopen(log, "rb");
+                    if (nf) {
+                        /* drain what was written to the old file before the rename */
+                        while ((c = getc_unlocked(in)) != EOF) {
+                            pos++;
+                            if (c != '\n') { if (len + 1 < cap) line[len++] = (char)c; continue; }
+                            handle_line(&ctx, line, len, line_start, logname);
+                            len = 0; line_start = pos;
+                        }
+                        fclose(in); in = nf; inode = cur.st_ino; len = 0; pos = line_start = 0;
+                    }
+                }
+            }
+            if (state && state_interval > 0 && now - last_save >= state_interval) {
+                if (save_state(t, state) != 0) fputs("tinybotd: cannot save state\n", stderr);
+                last_save = now;
+            }
+            if (stats_interval > 0 && now - last_stats >= stats_interval) {
+                print_stats(t, &ctx, "stats"); last_stats = now;
+            }
+            continue;
+        }
+        pos++;
+        if (c != '\n') {
+            if (len < MAX_LINE_BUF) {
+                if (len + 1 >= cap) {
+                    char *nl = realloc(line, cap * 2);
+                    if (!nl) { fputs("tinybotd: out of memory\n", stderr); rc = 1; break; }
+                    line = nl; cap *= 2;
+                }
+                line[len++] = (char)c;
+            }
+            continue;
+        }
+        handle_line(&ctx, line, len, line_start, logname);
+        len = 0;
+        line_start = pos;
+    }
+    print_stats(t, &ctx, "final");
+    if (state && save_state(t, state) != 0) { fprintf(stderr, "tinybotd: cannot save state\n"); rc = 1; }
+    if (out != stdout) fclose(out);
+    free(line);
+    fclose(in);
+    tb_free(t);
+    return rc;
+}
