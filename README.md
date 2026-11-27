@@ -29,6 +29,9 @@ c/build/tinybotd --log /var/log/nginx/access.log --format extended \
 
 `names.txt` should list your hostnames, one per line. See `c/OPERATING.md` for deployment details and `c/README.md` for the library and daemon reference. A sample systemd unit, installer, and logrotate config are also in `c/`.
 
+### Banning with fail2ban (experimental)
+The model does not ban anything by itself. For people who want to act on the flags, `tinybotd --action-log` writes the client IP of every `flag` decision to a separate local file, and `c/fail2ban/` has an example filter and a disabled jail. Run in shadow mode first and read the flags before enabling a ban, because sites that deliberately answer some crawlers with 403 produce flags for them (the filter skips `declared_bot=1` by default). See `c/OPERATING.md`, section 8.
+
 ## Repository layout
 
 | Path | Content |
@@ -45,6 +48,7 @@ c/build/tinybotd --log /var/log/nginx/access.log --format extended \
 python3 stream/golden_public_v1.py        # C-only check; with lightgbm installed, also compares C and Python feature by feature
 python3 stream/test_tinybotd.py           # daemon: follow, rotation, state, salt, limits (requires lightgbm)
 python3 stream/test_hashed_table.py       # SHA-256 and the hashed path table
+python3 stream/test_action_log.py         # optional action log for fail2ban (set TINYBOT_FAIL2BAN_REGEX to also test the filter)
 python3 stream/test_stream_v3.py          # bounded-memory behavior of the Python reference
 make -C c san                             # AddressSanitizer / UBSan build into c/build-san
 ```
@@ -53,7 +57,7 @@ The evaluation scripts behind the model card benchmarks are not included, as the
 
 ## Privacy
 
-Raw IP addresses, User-Agents, and URL paths are never written to disk. Both `session` and `actor` are salted hashes, so keep the salt file private on your server. The path table stores only 64-bit SHA-256 prefixes of lowercased paths along with two frequency counts.
+`decisions.jsonl` never contains IP addresses; IPs are written only to the optional action log (`--action-log`, off by default, file mode 0600, 7 days of retention in the example logrotate snippet). User-Agents and URL paths are never written. Both `session` and `actor` are salted hashes, so keep the salt file private on your server. The path table stores only 64-bit SHA-256 prefixes of lowercased paths along with two frequency counts.
 
 ## License and citation
 

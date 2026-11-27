@@ -83,7 +83,8 @@ tinybotd --log /var/log/nginx/access.log --format extended|timed \
          [--k 5] [--window-days 30] [--max-paths 3000] [--max-unknown-hosts 256] [--max-sessions 200000] \
          [--flag-threshold 0.9579] [--watch-threshold 0.3754] \
          [--state state.bin --state-interval 300] [--stats-interval 3600] [--out decisions.jsonl|-] \
-         [--replay-rotated] [--follow] [--from-start]
+         [--replay-rotated] [--follow] [--from-start] \
+         [--action-log FILE [--action-max-age 3600]]
 ```
 
 One JSON line per decision:
@@ -92,7 +93,7 @@ the k-th and the first request, `log` the file name, `offset` the byte offset of
 line in that file (uncompressed offset for `.gz`), `level` is `flag` (score >= 0.9579, FPR 0.1%),
 `watch` (>= 0.3754, FPR 1%) or `none`. `session` is a salted hash of host+IP+UA, `actor` a salted hash of
 the IP alone (`declared_bot` is 1 when the user agent contains bot, crawl, spider, slurp or +http: an unverified label, never a feature, no effect on `level`): one scanner that rotates user agents is many sessions but one actor. Never raw IP, UA or
-path (host strings are JSON-escaped).
+path (host strings are JSON-escaped). **decisions.jsonl never contains IP addresses; IPs are written only to the optional action log** (below).
 * **The hash seed must be secret.** With a known seed the actor hash of an IPv4 address can be reversed by
   trying all 2^32 addresses. `--salt-file FILE` keeps 16 random bytes (created from `/dev/urandom` with
   mode 0600 at the first start; keep it next to the state and never copy it off the server).
@@ -110,5 +111,15 @@ path (host strings are JSON-escaped).
   `MemoryMax=256M`, `Restart=on-failure`, `Nice=10`, no network, read-only system).
 
 `--model FILE` loads one model file (k = 5 only); `--model-dir DIR` reads `DIR/lgbm-E-k<k>.txt` for each `--k`.
+
+### Action log (experimental, off by default)
+`--action-log FILE` writes one line per **flag** decision, for fail2ban or similar tools (file mode 0600, created or reset to 0600, reopened on SIGHUP):
+```
+2026-11-27 10:15:30 +0000 flag ip=192.0.2.5 declared_bot=0 host=example.org score=0.981234
+```
+The time is the UTC time of the k-th request; `ip` is the client address of that log line (only address characters are accepted, anything else is skipped and counted);
+`host` is the host group with every character outside `[A-Za-z0-9._-]` replaced by `_`. Decisions older than `--action-max-age` seconds (default 3600, 0 = no limit) are not written, so
+a restart, a replay of rotated logs or a discarded state never produces old bans. `decisions.jsonl` is unchanged. Example filter, jail and logrotate snippet: `fail2ban/`, `tinybotd-action.logrotate`
+(7 days: the file holds IP addresses). Run in shadow mode first and read the flags before enabling any ban; see `OPERATING.md` section 8.
 
 Operator guide: `OPERATING.md`; installer: `install-tinybotd.sh`; logrotate snippet: `tinybotd.logrotate`.

@@ -31,6 +31,8 @@ SupplementaryGroups=adm
 # rotating hosts of unique paths and ~160 MB with 200000 open sessions, which does not fit into
 # MemoryMax=256M when both happen. 64 unknown host groups and 100000 sessions measured at
 # 122 MB / 90 MB, so both together stay under 256 MB; they are set explicitly here.
+# Optional, experimental (OPERATING.md section 8): add `--action-log /var/log/tinybot/action.log \` below to write
+# the client IPs of flag decisions for fail2ban. Off by default.
 ExecStart=/opt/tinybot/bin/tinybotd \
     --log /var/log/nginx/access.log --format extended \
     --model /opt/tinybot/model/tellbit-v1-k5.txt \

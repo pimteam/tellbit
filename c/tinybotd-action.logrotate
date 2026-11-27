@@ -1,0 +1,15 @@
+# /etc/logrotate.d/tinybotd-action - the action log holds client IP addresses: keep it short (7 days).
+# tinybotd reopens it on SIGHUP. Only needed when tinybotd runs with --action-log.
+/var/log/tinybot/action.log {
+    daily
+    rotate 7
+    missingok
+    notifempty
+    compress
+    delaycompress
+    create 0600 tinybot adm
+    sharedscripts
+    postrotate
+        /bin/systemctl kill -s HUP tinybotd.service >/dev/null 2>&1 || true
+    endscript
+}

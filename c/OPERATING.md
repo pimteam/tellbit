@@ -59,3 +59,13 @@ hash of the IP) to separate and group. Review cases **on the server** with `stre
 
 ## 7. Removing it
 `systemctl disable --now tinybotd`, delete `/etc/systemd/system/tinybotd.service`, `/etc/logrotate.d/tinybotd`, `/opt/tinybot`, `/var/lib/tinybot`, `/var/log/tinybot`, `userdel tinybot`.
+
+## 8. Optional (experimental): banning with fail2ban
+`decisions.jsonl` never contains IP addresses; IPs are written only to the optional action log. Nothing here is enabled by default, and **shadow mode comes first**: run for at least a week, read the
+flags (`summarize_decisions_v1.py`, `review_cases_v1.py` on the server), and check how many flags are bots that you block on purpose.
+1. Add `--action-log /var/log/tinybot/action.log` to `ExecStart` (flag decisions only, mode 0600; `--action-max-age 3600` by default so that restarts never re-ban old traffic) and restart.
+2. `install -m 644 tinybotd-action.logrotate /etc/logrotate.d/tinybotd-action` (7 days of history).
+3. Copy `fail2ban/tellbit.conf` to `/etc/fail2ban/filter.d/` and `fail2ban/tellbit-jail.conf` to `/etc/fail2ban/jail.d/tellbit.local`; check with
+   `fail2ban-regex /var/log/tinybot/action.log tellbit`; set `enabled = true` only after the review. The filter **skips `declared_bot=1`** lines (sites that answer crawlers with 403 flag many of them);
+   `maxretry = 1`, `bantime = 1d`; fill `ignoreip` with your own, monitoring and payment addresses.
+4. `$remote_addr` must be the real client (behind a CDN or proxy use the realip module), otherwise a ban hits the proxy.

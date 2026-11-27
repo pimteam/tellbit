@@ -42,7 +42,7 @@ Operating points (k = 5):
   - 3 host-local counters (`h_*`: how many other sessions on the same host requested the same paths, using past traffic only over a 30-day window).
   - 5 global path statistics from the shipped path table (`g_*`, computed from training labels only).
 - **Excluded from features:** User-Agent class, IP class, ASN, browser family, and verified-crawler flag (these are used for labeling only).
-- **Output (daemon):** One JSON line per scored session containing the host, timestamps of the 1st and k-th request, byte offset of the k-th log line, salted source hash (`actor`), `declared_bot` (0/1), `score`, and `level` (`flag`, `watch` or `none`; one line is written for every scored session). No raw IP, User-Agent, or URL path is written.
+- **Output (daemon):** One JSON line per scored session containing the host, timestamps of the 1st and k-th request, byte offset of the k-th log line, salted source hash (`actor`), `declared_bot` (0/1), `score`, and `level` (`flag`, `watch` or `none`; one line is written for every scored session). No raw IP, User-Agent, or URL path is written to this file: `decisions.jsonl` never contains IP addresses. IPs are written only to the optional action log (`--action-log`, off by default), see Section 8.
 
 ## 4. Training data and labels
 
@@ -99,7 +99,7 @@ The current release has not yet completed a full 14-day shadow run (shadow figur
 
 ## 8. Privacy
 
-The daemon processes server-side logs locally and writes no raw IPs, User-Agents, or paths. Source hashes (`actor`) rely on a secret server-side salt (without a secret salt, IPv4 hashes would be reversible).
+The daemon processes server-side logs locally and writes no raw IPs, User-Agents, or paths to its decisions file (`decisions.jsonl` never contains IP addresses). IP addresses are written only to the optional action log (`--action-log`, off by default, intended for fail2ban; file mode 0600, short retention in the example logrotate snippet), which exists so that flags can be acted on; it contains only `flag` decisions. Enable it only after a shadow period, and note the limitation about site policy in Section 7. Source hashes (`actor`) rely on a secret server-side salt (without a secret salt, IPv4 hashes would be reversible).
 
 The model weights contain no client data outside the aggregate path statistics (`g_*`). The shipped path table stores no plaintext paths: each entry holds only the first 64 bits of the SHA-256 hash of a lowercased path (with query strings and fragments stripped) plus two counts (how many training site groups saw that path in good sessions versus bad sessions). The table cannot be enumerated and only answers whether a known path appeared during training, not on which site. This design prevents client domains or sensitive path fragments from leaking into the published artifact; generalized examples of predictive signals are discussed in the accompanying article.
 

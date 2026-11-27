@@ -10,6 +10,11 @@
  * level = flag when score >= --flag-threshold (default 0.9579, FPR 0.1% of model E at k = 5),
  * watch when score >= --watch-threshold (default 0.3754, FPR 1%). It never acts on traffic and
  * never prints raw IPs, user agents or paths (the offset points into the log on the server).
+ * decisions.jsonl never contains IP addresses. IPs are written only to the optional action log
+ * (--action-log FILE, off by default, mode 0600): one line per flag decision,
+ *   <UTC time of the k-th request> +0000 flag ip=<client ip> declared_bot=0|1 host=<host> score=<s>
+ * for fail2ban or similar. Decisions older than --action-max-age seconds (default 3600; 0 = no
+ * limit) are not written, so a restart or a replay never bans old traffic.
  *
  * State is saved atomically on SIGTERM/SIGINT/exit and every --state-interval seconds, and
  * loaded at start if present; lines older than the loaded state are skipped on replay.
@@ -165,7 +170,62 @@ typedef struct {
     int format;
     double flag_thr, watch_thr;
     unsigned long long decisions, flagged, watched;
+    FILE *action;               /* optional action log (flag decisions with the client IP) */
+    long action_max_age;        /* seconds; 0 = no limit */
+    unsigned long long action_lines, action_skipped;
 } Ctx;
+
+/* The client address of a log line: field 2 of the "extended" format (field 1 is the host), field 1
+ * of "timed". Only characters of an IPv4 / IPv6 address are accepted. */
+static int client_ip(int format, const char *line, size_t len, char *ip, size_t cap) {
+    size_t i = 0;
+    if (format == TB_FMT_EXTENDED) {
+        while (i < len && line[i] != ' ') i++;
+        i++;
+    }
+    size_t start = i;
+    while (i < len && line[i] != ' ') i++;
+    size_t n = i - start;
+    if (start >= len || n < 2 || n >= cap || n > 45) return 0;
+    for (size_t j = 0; j < n; j++) {
+        char ch = line[start + j];
+        if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F') ||
+              ch == '.' || ch == ':')) return 0;
+        ip[j] = ch;
+    }
+    ip[n] = 0;
+    return 1;
+}
+
+static void write_action(Ctx *c, const char *line, size_t len, const tb_decision *d) {
+    char ip[48];
+    if (c->action_max_age > 0 && (long)time(NULL) - (long)d->time > c->action_max_age) { c->action_skipped++; return; }
+    if (!client_ip(c->format, line, len, ip, sizeof ip)) { c->action_skipped++; return; }
+    char host[132];
+    size_t h = 0;
+    for (const char *p = d->host_group; *p && h + 1 < sizeof host; p++) /* no space or control character can leave the field */
+        host[h++] = ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+                     *p == '.' || *p == '-' || *p == '_') ? *p : '_';
+    host[h] = 0;
+    time_t tt = (time_t)d->time;
+    struct tm tmv;
+    char ts[32];
+    gmtime_r(&tt, &tmv);
+    strftime(ts, sizeof ts, "%Y-%m-%d %H:%M:%S", &tmv);
+    fprintf(c->action, "%s +0000 flag ip=%s declared_bot=%d host=%s score=%.6f\n", ts, ip,
+            d->declared_bot ? 1 : 0, host, d->score);
+    fflush(c->action);
+    c->action_lines++;
+}
+
+static FILE *open_action(const char *path) { /* append, mode 0600 (also for an existing file), no symlink */
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return NULL;
+    if (fchmod(fd, 0600) != 0) { close(fd); return NULL; }
+    FILE *f = fdopen(fd, "a");
+    if (!f) close(fd);
+    return f;
+}
 
 static void json_str(FILE *out, const char *s) { /* ASCII-safe JSON string body */
     for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
@@ -191,6 +251,7 @@ static void handle_line(Ctx *c, const char *line, size_t len, uint64_t offset, c
                     "\",\"actor\":\"%016" PRIx64 "%016" PRIx64 "\",\"declared_bot\":%d,\"score\":%.6f,\"level\":\"%s\"}\n",
             offset, d.session[0], d.session[1], d.actor[0], d.actor[1], d.declared_bot ? 1 : 0, d.score, level);
     fflush(c->out);
+    if (c->action && !strcmp(level, "flag")) write_action(c, line, len, &d);
 }
 
 /* Reads a source to its end (replay). Returns 0, or -1 when the source failed. */
@@ -240,6 +301,8 @@ static void print_stats(const tb *t, const Ctx *c, const char *what) {
             c->decisions, c->flagged, c->watched, s.host_groups, s.unknown_hosts, s.path_states,
             s.buckets, s.open_sessions, s.evicted, s.sessions_evicted, s.hosts_evicted,
             s.hosts_released, s.overflow_lines, s.alloc_failures);
+    if (c->action)
+        fprintf(stderr, "tinybotd: %s action log: lines %llu skipped %llu\n", what, c->action_lines, c->action_skipped);
 }
 
 static void usage(void) {
@@ -250,13 +313,15 @@ static void usage(void) {
           "  [--flag-threshold 0.9579] [--watch-threshold 0.3754] [--threshold = --flag-threshold]\n"
           "  [--state FILE] [--state-interval SEC] [--stats-interval SEC] [--out FILE|-]\n"
           "  [--replay-rotated] [--follow] [--from-start]\n"
+          "  [--action-log FILE (experimental: client IPs of flag decisions for fail2ban, mode 0600) [--action-max-age SEC]]\n"
           "  [--salt-file FILE (16 secret random bytes, created if missing) | --salt-seed N (tests only)]\n"
           "SIGHUP reopens --out (logrotate); SIGTERM/SIGINT save the state and exit.\n", stderr);
 }
 
 int main(int argc, char **argv) {
     const char *log = NULL, *model_dir = NULL, *model_file = NULL, *table = NULL, *names = NULL, *state = NULL, *outp = "-",
-               *salt_file = NULL;
+               *salt_file = NULL, *action_path = NULL;
+    long action_max_age = 3600;
     int format = TB_FMT_EXTENDED, follow = 0, from_start = 0, replay = 0, state_interval = 300,
         stats_interval = 3600, k_given = 0;
     double flag_thr = DEFAULT_FLAG_THRESHOLD, watch_thr = DEFAULT_WATCH_THRESHOLD;
@@ -274,6 +339,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--server-names")) names = NEXT();
         else if (!strcmp(a, "--state")) state = NEXT();
         else if (!strcmp(a, "--out")) outp = NEXT();
+        else if (!strcmp(a, "--action-log")) action_path = NEXT();
+        else if (!strcmp(a, "--action-max-age")) action_max_age = atol(NEXT());
         else if (!strcmp(a, "--format")) {
             const char *f = NEXT();
             if (!strcmp(f, "extended")) format = TB_FMT_EXTENDED;
@@ -353,7 +420,12 @@ int main(int argc, char **argv) {
     sa.sa_handler = on_hup; /* SIGHUP: reopen the output file (logrotate) */
     sigaction(SIGHUP, &sa, NULL);
 
-    Ctx ctx = {t, out, format, flag_thr, watch_thr, 0, 0, 0};
+    FILE *action = NULL;
+    if (action_path && !(action = open_action(action_path))) {
+        fprintf(stderr, "tinybotd: cannot open action log %s: %s\n", action_path, strerror(errno));
+        return 1;
+    }
+    Ctx ctx = {t, out, format, flag_thr, watch_thr, 0, 0, 0, action, action_max_age, 0, 0};
     int rc = 0;
 
     if (replay) { /* oldest rotated file first */
@@ -393,6 +465,11 @@ int main(int argc, char **argv) {
                     FILE *no = fopen(outp, "a");
                     if (no) { fclose(out); out = no; ctx.out = no; }
                     else fprintf(stderr, "tinybotd: cannot reopen %s\n", outp);
+                }
+                if (action) {
+                    FILE *na = open_action(action_path);
+                    if (na) { fclose(action); action = na; ctx.action = na; }
+                    else fprintf(stderr, "tinybotd: cannot reopen %s\n", action_path);
                 }
             }
             time_t now = time(NULL);
@@ -441,6 +518,7 @@ int main(int argc, char **argv) {
     print_stats(t, &ctx, "final");
     if (state && save_state(t, state) != 0) { fprintf(stderr, "tinybotd: cannot save state\n"); rc = 1; }
     if (out != stdout) fclose(out);
+    if (action) fclose(action);
     free(line);
     fclose(in);
     tb_free(t);
