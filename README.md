@@ -13,8 +13,10 @@ First make nginx write the log format the daemon reads (called `extended`; reloa
 ```nginx
 log_format tellbit '$host $remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent '
                    '"$http_referer" "$http_user_agent" rt=$request_time urt=$upstream_response_time';
-access_log /var/log/nginx/access.log tellbit;
+access_log /var/log/nginx/tellbit.log tellbit;   # in addition to your existing access_log
 ```
+
+**Tellbit reads only the `extended` (or `timed`) format, not `combined`.** Do not replace the log format you already use: add a second `access_log` with this format and keep the old one, so that fail2ban filters, GoAccess, awstats and other tools that parse your existing log keep working. nginx allows several `access_log` directives in one block. One trap: a `server` block that has its own `access_log` does not inherit the one from `http`, so add the second line there too (and note that `access_log off;` in a location also switches this log off for it). Lines written before you add the format cannot be replayed, because older logs have no `$host`; the daemon starts cold and warms its host-local counters over the first days.
 
 Then build, test and run:
 
@@ -22,7 +24,7 @@ Then build, test and run:
 cd c && make                                 # builds c/build/libtinybot.so and c/build/tinybotd (C11, libm only)
 cd .. && python3 stream/golden_public_v1.py  # generates a synthetic log, runs tinybotd, checks testdata/synthetic-v1.expected.tsv
 
-c/build/tinybotd --log /var/log/nginx/access.log --format extended \
+c/build/tinybotd --log /var/log/nginx/tellbit.log --format extended \
     --model model/tellbit-v1-k5.txt --path-table model/path-table-v2.tsv \
     --server-names names.txt --out decisions.jsonl
 ```

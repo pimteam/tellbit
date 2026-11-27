@@ -34,7 +34,7 @@ SupplementaryGroups=adm
 # Optional, experimental (OPERATING.md section 8): add `--action-log /var/log/tinybot/action.log \` below to write
 # the client IPs of flag decisions for fail2ban. Off by default.
 ExecStart=/opt/tinybot/bin/tinybotd \
-    --log /var/log/nginx/access.log --format extended \
+    --log /var/log/nginx/tellbit.log --format extended \
     --model /opt/tinybot/model/tellbit-v1-k5.txt \
     --path-table /opt/tinybot/model/path-table-v2.tsv \
     --server-names /opt/tinybot/server-names.txt \

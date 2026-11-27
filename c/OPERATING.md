@@ -11,8 +11,9 @@ User-Agent or path.
   ```nginx
   log_format tellbit '$host $remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent '
                      '"$http_referer" "$http_user_agent" rt=$request_time urt=$upstream_response_time';
-  access_log /var/log/nginx/access.log tellbit;
+  access_log /var/log/nginx/tellbit.log tellbit;   # a second log next to your existing one
   ```
+  Keep your existing log format and add this as a second `access_log` (a `server` block with its own `access_log` needs the line too). Point `--log` in the unit to this file.
   Check one line against the format before the first start: `tinybotd` counts unparsable lines (`unparsable` in the stats line; it should stay near 0).
 - The files `model/tellbit-v1-k5.txt` and `model/path-table-v2.tsv` (hashed path table: no path strings, only SHA-256 prefixes with counts) from the project (in this repository, not part of the C sources). The older v1 path tables (path strings) are still accepted and give identical results.
 

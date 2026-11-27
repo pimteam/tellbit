@@ -78,7 +78,7 @@ escapes them, all 86 852 distinct paths of both databases are ASCII).
 ## tinybotd (shadow mode)
 
 ```
-tinybotd --log /var/log/nginx/access.log --format extended|timed \
+tinybotd --log /var/log/nginx/tellbit.log --format extended|timed \
          (--model-dir models-v5 | --model model/tellbit-v1-k5.txt) --path-table path-table-v2.tsv --server-names names.txt \
          [--k 5] [--window-days 30] [--max-paths 3000] [--max-unknown-hosts 256] [--max-sessions 200000] \
          [--flag-threshold 0.9579] [--watch-threshold 0.3754] \
