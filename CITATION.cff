@@ -7,6 +7,7 @@ authors:
     given-names: "Bob"
     affiliation: "Kiboko Labs / Cerebral Consulting"
 repository-code: "https://github.com/pimteam/tellbit"
+url: "https://huggingface.co/kibokolabs/tellbit"
 abstract: >-
   Tellbit is a lightweight LightGBM model and C runtime (libtinybot, tinybotd)
   that detects vulnerability scanners and brute-force bots from the first five
