@@ -1,94 +1,104 @@
-# Tellbit — Tiny Bot Behavior Detector: model card
+# Tellbit: Tiny Bot Behavior Detector (Model Card)
 
-Model `tellbit-v1` (k = 5). Every number below is copied from an internal evaluation report. Client site names are not used.
-*tinybot is the original working name; internal identifiers (`libtinybot`, `tinybotd`, `tb_*`) keep it.*
+Model `tellbit-v1` (k = 5). All benchmark figures below come from internal evaluation reports; client site names are omitted.
+
+*Note: `tinybot` was the project's original working name. Internal identifiers (`libtinybot`, `tinybotd`, `tb_*`) keep it to avoid unnecessary churn.*
 
 ## 1. Summary
-A tiny gradient-boosted decision-tree model (LightGBM, 300 trees, ~1 MB text, 67 numeric features) that predicts, from the **first k = 5 requests of an HTTP session**, whether
-the session is a vulnerability scanner / brute-force bot. It runs without Python or a GPU: a C library (`libtinybot`) and a daemon (`tinybotd`) read nginx access logs, build the
-features, and write a score per session. In shadow mode the daemon only writes decisions; it never acts on traffic.
-Operating points (k = 5): **flag** at score ≥ 0.9579 (false-positive rate 0.1 % on the calibration data), **watch** at ≥ 0.3754 (FPR 1 %).
+
+Tellbit is a small gradient-boosted decision tree model (LightGBM, 300 trees, ~1 MB text file, 67 numeric features) that predicts whether an HTTP session is a vulnerability scanner or brute-force bot from its **first k = 5 requests**. It runs without Python or a GPU: a C library (`libtinybot`) and a daemon (`tinybotd`) read nginx access logs, compute features on the fly, and write one JSON line with a score per session. In shadow mode, the daemon only logs decisions and never touches live traffic.
+
+Operating points (k = 5):
+- **flag**: score >= 0.9579 (0.1% false-positive rate on calibration data)
+- **watch**: score >= 0.3754 (1% false-positive rate on calibration data)
 
 ## 2. Intended use and out of scope
-- Intended: early triage of web-server traffic (sessions of 5+ requests) on nginx servers; shadow-mode evidence for rate-limit / block lists; research.
-- Not intended: automatic blocking without review of the flagged cases; judging single requests; sessions shorter than 5 requests (no decision is made); identifying people.
-- Not validated: non-nginx servers, servers behind a CDN that hides client IPs, APIs / SPAs, sites that are not mostly WordPress / PHP.
+
+- **Intended use:** Early triage of web-server traffic (sessions of 5+ requests) on nginx servers; shadow-mode evidence for rate-limiting or blocklists; research.
+- **Not intended for:** Automatic blocking without reviewing flagged cases; scoring single requests; sessions shorter than 5 requests (no decision is made); identifying individuals.
+- **Not validated on:** Non-nginx servers, servers behind a CDN that masks client IPs, APIs or SPAs, and sites that are not primarily WordPress / PHP.
 
 ## 3. Input and output
-- Input: one access-log line per request (format with `$host`, `$remote_addr`, `$time_local`, `$request`, `$status`, `$body_bytes_sent`, `$http_referer`, `$http_user_agent`,
-  optionally `$request_time` / `$upstream_response_time`). A session is host + client IP + User-Agent with a 1800 s inactivity gap.
-- Features (67): 43 request-prefix features (status shares, methods, path classes, bytes, timing, ...), 11 `lpm_*` features in which statuses 444 and 429 are masked as
-  *local policy*, 5 behaviour features, 3 host-local counters (`h_*`: how many other sessions of the same host asked for the same paths, past traffic only, 30-day window),
-  5 global path statistics from the shipped path table (`g_*`, computed from training labels only).
-- Not used as features: user-agent class, IP class, ASN, browser family, verified-crawler flag (label-only columns).
-- Output (daemon): one JSON line per decision: host, times of the 1st and k-th request, byte offset of the k-th line, salted source hash `actor`, `declared_bot` (0/1),
-  `score`, `level` (flag / watch). No IP, User-Agent or path is written.
+
+- **Input:** One nginx access-log line per request containing `$host`, `$remote_addr`, `$time_local`, `$request`, `$status`, `$body_bytes_sent`, `$http_referer`, `$http_user_agent`, and optionally `$request_time` / `$upstream_response_time`. A session is defined as `(host, client IP, User-Agent)` with a 1,800-second inactivity timeout.
+- **Features (67 total):**
+  - 43 request-prefix features (status code shares, HTTP methods, path classes, byte counts, timing, etc.).
+  - 11 `lpm_*` features where statuses 444 and 429 are masked as *local policy*.
+  - 5 behavior features.
+  - 3 host-local counters (`h_*`: how many other sessions on the same host requested the same paths, using past traffic only over a 30-day window).
+  - 5 global path statistics from the shipped path table (`g_*`, computed from training labels only).
+- **Excluded from features:** User-Agent class, IP class, ASN, browser family, and verified-crawler flag (these are used for labeling only).
+- **Output (daemon):** One JSON line per scored session containing the host, timestamps of the 1st and k-th request, byte offset of the k-th log line, salted source hash (`actor`), `declared_bot` (0/1), `score`, and `level` (`flag` or `watch`). No raw IP, User-Agent, or URL path is written.
 
 ## 4. Training data and labels
-- the operator's shared server (53 WordPress sites): 30 days, 5 122 436 requests, 997 996 sessions; 90 106 sessions with ≥ 5 requests (internal evaluation report). Mostly WordPress / PHP sites on nginx.
-- Labels are **hindsight labels (v6)**, produced by rules over the whole session (sensitive paths, login POST floods, 404 / PHP-404 shares, scanner user agents, datacenter
-  networks, ...) and a "good" side of humans, verified crawlers and declared bots; sessions that no rule fires on are *unlabeled* and are not used for training or scoring. Labels
-  are not ground truth: the model partly learns the label rules. Declared bots and verified crawlers are treated as good traffic.
-- Evaluation is out-of-fold by host group (5 folds over sites), so no site is scored by a model that saw it in training.
 
-## 5. Results (frozen numbers)
-the operator's shared server, k = 5, out-of-fold, host-local counters simulated online (past traffic only) (internal evaluation report):
-| operating point | FPR | recall (all bad sessions) | 95 % CI |
+- **Primary dataset (Server A):** A shared server hosting 53 mostly WordPress / PHP sites on nginx. The dataset covers 30 days: 5,122,436 requests and 997,996 sessions, of which 90,106 have at least 5 requests.
+- **Labels:** Training uses **hindsight labels (v6)** generated by rules applied to each complete session (sensitive paths, login POST floods, 404 / PHP-404 ratios, known scanner User-Agents, datacenter networks, etc.). The "good" class consists of humans, verified crawlers, and declared bots. Sessions that trigger no rule remain *unlabeled* and are excluded from training and scoring. Because these labels are rule-derived rather than human ground truth, the model partly learns the underlying label rules.
+- **Cross-validation:** Evaluation on Server A is out-of-fold grouped by host (5 folds across sites), ensuring no site is scored by a model trained on its own traffic.
+
+## 5. Evaluation results
+
+### Server A (training server, k = 5, out-of-fold)
+Host-local counters were simulated online using past traffic only:
+
+| Operating point | FPR | Recall (all bad sessions) | 95% CI |
 |---|---|---|---|
-| @1 % | 0.999 % (273 FP) | 98.6 % | – |
-| @0.1 % | 0.099 % (27 FP) | 94.0 % | [89.4 %, 97.5 %] |
-Second server (not in training, final model without retraining, fixed the operator's shared server thresholds) (internal evaluation report):
-| operating point | FPR | recall | 95 % CI of recall | declared-bot flagged share | ex-human flagged share |
+| @1% | 0.999% (273 FP) | 98.6% | - |
+| @0.1% | 0.099% (27 FP) | 94.0% | [89.4%, 97.5%] |
+
+### Server B (holdout server, no retraining)
+Evaluated with the final model and fixed thresholds calibrated on Server A:
+
+| Operating point | FPR | Recall | 95% CI (recall) | Declared-bot flagged share | Ex-human flagged share* |
 |---|---|---|---|---|---|
-| @1 % | 0.296 % (31 FP of 10 484 good) | 95.4 % | [94.1 %, 96.5 %] | 16.9 % | 1.99 % |
-| @0.1 % | 0.019 % (2 FP) | 90.3 % | [88.5 %, 92.0 %] | 1.2 % | 0.59 % |
-Rules-only baseline at k = 5 / @0.1 %: 75.0 % (the operator's shared server), 79.8 % (second server) (internal evaluation report). Recall at k = 3 is lower (second server @0.1 %: 67.2 %), at k = 10 higher (94.2 %).
-Note the second server has few good sessions: a 0.1 % FPR means 2 sessions, so the interval is wide.
-**Memory limits do not change the numbers** (max 3000 paths per host: the operator's shared server @0.1 % 26 FP / 94.1 %, second server 4 FP / 90.4 %; unlimited 27 FP / 94.0 %, 2 FP / 90.3 %) (internal evaluation report).
+| @1% | 0.296% (31 FP of 10,484 good) | 95.4% | [94.1%, 96.5%] | 16.9% | 1.99% |
+| @0.1% | 0.019% (2 FP) | 90.3% | [88.5%, 92.0%] | 1.2% | 0.59% |
+
+*\*Ex-human sessions are sessions that an earlier version of the label rules treated as human, but v6 rules reclassified (mostly checks for a VPN-checker URL). Because they behave like human visitors, this column shows how often the model flags them rather than treating them as normal traffic.*
+
+- **Baseline and window size:** A rules-only baseline at k = 5 and @0.1% FPR achieves 75.0% recall on Server A and 79.8% on Server B. On Server B (@0.1% FPR), recall drops to 67.2% at k = 3 and rises to 94.2% at k = 10.
+- **Sample-size caveat:** Server B has relatively few good sessions, so 0.1% FPR corresponds to only 2 sessions and yields a wider uncertainty band.
+- **Bounded memory impact:** Enforcing the default cap of 3,000 tracked paths per host leaves performance virtually unchanged (Server A @0.1%: 26 FP / 94.1% recall vs. 27 FP / 94.0% unlimited; Server B @0.1%: 4 FP / 90.4% recall vs. 2 FP / 90.3% unlimited).
 
 ## 6. Speed and memory (C implementation)
-Bit-identical floats to the Python reference on x86_64 and aarch64 (golden tests, 0 differences, fuzz and ASAN/UBSAN clean) (internal evaluation report).
-~430–470 k log lines/s (x86_64), ~620–640 k lines/s (aarch64) single thread; 30 days of traffic of 53 sites in ~8 s; ~45 MB RSS at the default limit of 3000 paths per host.
-Bounded memory against floods: limits on paths per host, unknown host groups, open sessions; allocation failures are counted, never abort. Worst measured flood: 122 MB (unit
-limits). Daemon in production shadow: ~30 MB.
 
-## 7. Limitations (read before use)
-1. **The model cannot distinguish site policy from scanner behaviour.** Only 444 and 429 are masked as local policy. In the training data a 403 is almost always a scanner
-   response (71 % of sessions whose k-th request is 403; declared bots / verified crawlers 0.5 %). Sites that intentionally answer some crawlers or clients with 403 will see those
-   clients scored like scanners. In shadow mode on one such site, 12.9 % of flags and 54 % of watch decisions were declared bots answered with 403. Use the `declared_bot` output
-   field when reviewing, and do not block on the model's decision alone on such sites. Planned: an optional log field marking policy blocks, so that policy 403s can be masked like 444/429.
-   [TODO before release: update the shadow numbers after the 14-day run.]
-2. **Labels are hindsight rules, not human ground truth.** Recall is recall against those rules; precision on a new site is unknown until reviewed. A first review of ~30 flagged /
-   watch cases on one site found scanners in the top band, and a mix of blocked crawlers, a mail client prefetching images and cached-asset-only humans in the lower bands
-   (small, biased sample, not a precision estimate).
-3. **Same operator.** All training and evaluation data (including the second server and the shadow server) come from servers of one operator; generalisation to other operators is untested.
-3b. **Traffic mix.** Trained and evaluated on WordPress-heavy nginx sites. Other stacks are untested. **[Open: test on non-WordPress servers.]**
-4. **Session definition.** A scanner that rotates the User-Agent on every request becomes many short sessions; use `actor` (salted IP hash) to group them. UA-less requests are
-   singleton sessions that only feed the counters.
-5. **Warm-up.** Host-local features need past traffic of the same host; a cold start scores worse for the first days (replay of rotated logs at start warms the counters).
-6. **Declared bot ≠ verified.** `declared_bot` only checks for `bot`, `crawl`, `spider`, `slurp`, `+http` in the User-Agent; it can be forged and is never a model input.
-7. Hash-collision risk on 64-bit session identities is accepted (cost: one wrong counter).
-8. No evaluation under adaptive adversaries who know the model.
+- **Numerical parity:** Produces bit-identical floats compared to the Python reference on both `x86_64` and `aarch64` (0 differences on golden tests; fuzzing and ASan/UBSan clean).
+- **Throughput:** ~430-470k log lines/s on `x86_64` and ~620-640k lines/s on `aarch64` (single-threaded). Replaying 30 days of traffic across 53 sites takes ~8 seconds.
+- **Memory footprint:** ~45 MB RSS at the default 3,000 paths/host cap (~30 MB in production shadow mode). Hard limits bound paths per host, unknown host groups, and open sessions; allocation failures are counted and never abort the process. Worst measured flood test: 122 MB under unit limits.
+
+## 7. Limitations
+
+Read these carefully before deploying Tellbit:
+
+1. **Cannot separate site policy from scanner behavior.** Only HTTP 444 and 429 are masked as local policy. In the training data, 403 is strongly associated with scanners (71% of sessions whose k-th request returns 403, versus 0.5% for declared bots and verified crawlers). Sites that intentionally return 403 to specific crawlers or clients will see those clients scored like scanners. Over the first two days of a shadow run on one such server, 12.9% of `flag` decisions and 54% of `watch` decisions were declared bots receiving 403s. Always check the `declared_bot` field when reviewing output, and do not auto-block on the model score alone on such sites. A planned update adds an optional log field for policy blocks so policy 403s can be masked like 444 and 429.
+2. **Hindsight labels are not human ground truth.** Reported recall measures agreement with the v6 rules; real-world precision on a new site is unknown until reviewed. An initial manual review of ~30 flagged and watch cases on one site found scanners in the top score band, while lower bands mixed blocked crawlers, a mail client prefetching images, and humans hitting cached assets only (a small, biased sample, not a formal precision estimate).
+3. **Single operator.** All training, holdout, and shadow data come from servers managed by one operator. Generalization to other environments is untested.
+4. **WordPress-heavy traffic mix.** The model was trained and evaluated primarily on WordPress / PHP sites behind nginx. Other application stacks are untested.
+5. **Session boundaries.** A scanner that rotates its User-Agent on every request splits into many single-request sessions; use the salted IP hash (`actor`) to group them downstream. Requests without a User-Agent form singleton sessions that only update path counters.
+6. **Cold-start warm-up.** Host-local features depend on past traffic for the same host, so scores are less reliable during the first few days of operation. Replaying rotated logs at startup warms the counters immediately.
+7. **Declared bots are not verified.** The `declared_bot` flag only checks for `bot`, `crawl`, `spider`, `slurp`, or `+http` in the User-Agent string. It can be spoofed and is never used as a model input.
+8. **Hash collisions.** The runtime accepts the low collision risk of 64-bit session identity hashes (the worst-case impact is a single miscounted session).
+9. **Adaptive adversaries.** The model has not been evaluated against attackers who actively tailor their traffic to evade it.
+
+### Pending evidence
+The current release has not yet completed a full 14-day shadow run (shadow figures above reflect the first two days), a large-scale manual precision audit, or validation on non-WordPress stacks and third-party operators.
 
 ## 8. Privacy
-The daemon works on server-side logs only and writes no IP, User-Agent or path; the source hash uses a secret salt (a known salt would make IPv4 hashes reversible). The model
-weights contain no client data other than aggregate path statistics in `g_*` (path table). The shipped path table stores no path strings. Each entry is the first 64 bits of the SHA-256 of the lower-cased path (query string and fragment removed), with two counts: the number of
-training site groups on which the path was seen in good sessions and in bad sessions. The table cannot be enumerated; it can only answer whether a given path was seen, not on which site.
-As a consequence, the table cannot be inspected by readers; example signals are described in generalized form in the article. (Reason: unfiltered paths can contain client domains, so a denylist filter is not reliable.)
+
+The daemon processes server-side logs locally and writes no raw IPs, User-Agents, or paths. Source hashes (`actor`) rely on a secret server-side salt (without a secret salt, IPv4 hashes would be reversible).
+
+The model weights contain no client data outside the aggregate path statistics (`g_*`). The shipped path table stores no plaintext paths: each entry holds only the first 64 bits of the SHA-256 hash of a lowercased path (with query strings and fragments stripped) plus two counts (how many training site groups saw that path in good sessions versus bad sessions). The table cannot be enumerated and only answers whether a known path appeared during training, not on which site. This design prevents client domains or sensitive path fragments from leaking into the published artifact; generalized examples of predictive signals are discussed in the accompanying article.
 
 ## 9. Reproducibility
-Labels v6 and features v3 (variant E) are frozen; the model is LightGBM 4.7.0, `model/tellbit-v1-k5.txt`. Results on x86_64 and aarch64 may differ in the last bits of the Python
-reference scores; the C inference equals the Python reference exactly on each architecture.
-**What can be checked here:** `stream/golden_public_v1.py` regenerates a synthetic log from a fixed seed and checks that `tinybotd` (C) and the Python reference produce the
-decisions in `testdata/synthetic-v1.expected.tsv` (all 67 features exactly, scores to 1e-12 between C and Python); `stream/test_tinybotd.py`, `stream/test_hashed_table.py`
-and `stream/test_stream_v3.py` test the daemon, the hashed table and the bounded-memory behaviour.
-**What cannot:** the evaluation scripts depend on private log-derived databases and are not published; the numbers in this card come from internal evaluation reports.
-The label rules (section 4) are described in the accompanying article.
 
-## 10. Citation and missing evidence
-- License: Apache-2.0 for code and weights. Cite with `CITATION.cff` (Bob Handzhiev, Kiboko Labs / Cerebral Consulting).
-- Missing evidence: a shadow period of 14 days (currently a few days), per-case review beyond a small sample, a non-WordPress server, other operators.
+Labels v6 and features v3 (variant E) are frozen; the model was trained with LightGBM 4.7.0 (`model/tellbit-v1-k5.txt`). Minor last-bit floating-point differences may exist between `x86_64` and `aarch64` in the Python reference, while the C runtime matches the Python reference exactly on each architecture.
 
-## Acknowledgments
-The code, evaluation and documentation were developed with Claude (Anthropic) as an AI coding assistant, under the author's direction and review.
-Author: Bob Handzhiev, Kiboko Labs / Cerebral Consulting. License: Apache-2.0.
+- **Verifiable in this repository:** `stream/golden_public_v1.py` generates a synthetic log from a fixed seed and verifies that `tinybotd` (C) and the Python reference match `testdata/synthetic-v1.expected.tsv` (exact match across all 67 features, scores within `1e-12`). Additional suites (`stream/test_tinybotd.py`, `stream/test_hashed_table.py`, `stream/test_stream_v3.py`) test the daemon, hashed table, and bounded-memory behavior.
+- **Not published:** The evaluation scripts rely on private log-derived databases and are omitted. The label rules referenced in Section 4 are documented in the accompanying article.
+
+## 10. License, citation, and acknowledgments
+
+- **License:** Apache-2.0 (`LICENSE`) for both code and model weights.
+- **Citation:** Please cite this project using `CITATION.cff`.
+- **Author:** Bob Handzhiev, Kiboko Labs / Cerebral Consulting.
+- **Acknowledgments:** The code, evaluation scripts, and documentation were developed with Claude (Anthropic) as an AI coding assistant under the author's direction and review.

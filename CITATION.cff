@@ -1,16 +1,23 @@
 cff-version: 1.2.0
-message: "If you use this software or model, please cite it as below."
-title: "Tellbit — Tiny Bot Behavior Detector"
+title: "Tellbit: Tiny Bot Behavior Detector"
+message: "If you use Tellbit in your work, please cite it using the metadata below."
 type: software
-version: "v1"
-license: Apache-2.0
 authors:
-  - given-names: "Bob"
-    family-names: "Handzhiev"
+  - family-names: "Handzhiev"
+    given-names: "Bob"
     affiliation: "Kiboko Labs / Cerebral Consulting"
-abstract: "A tiny LightGBM model that predicts from the first five requests of an HTTP session whether it is a scanner or brute-force bot, with a C library and a log-reading daemon (no Python needed)."
+repository-code: "https://github.com/pimteam/tellbit"
+abstract: >-
+  Tellbit is a lightweight LightGBM model and C runtime (libtinybot, tinybotd)
+  that detects vulnerability scanners and brute-force bots from the first five
+  HTTP requests in nginx access logs.
 keywords:
-  - bot detection
+  - bot-detection
+  - cybersecurity
+  - lightgbm
   - nginx
-  - LightGBM
-  - web security
+  - anomaly-detection
+  - machine-learning
+license: Apache-2.0
+version: "1.0.0"
+date-released: "2026-11-27"
