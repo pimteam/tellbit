@@ -8,6 +8,16 @@ Read `MODEL_CARD.md` before wiring the scores into anything automated. It covers
 
 ## Quick start
 
+First make nginx write the log format the daemon reads (called `extended`; reload nginx afterwards):
+
+```nginx
+log_format tellbit '$host $remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent '
+                   '"$http_referer" "$http_user_agent" rt=$request_time urt=$upstream_response_time';
+access_log /var/log/nginx/access.log tellbit;
+```
+
+Then build, test and run:
+
 ```bash
 cd c && make                                 # builds c/build/libtinybot.so and c/build/tinybotd (C11, libm only)
 cd .. && python3 stream/golden_public_v1.py  # generates a synthetic log, runs tinybotd, checks testdata/synthetic-v1.expected.tsv

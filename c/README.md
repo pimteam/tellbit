@@ -66,7 +66,7 @@ features (`features-v3`, variant E) bit for bit.
 * The bound is the **product of the limits**, not a byte budget: 3000 paths x (known + unknown +
   overflow groups) and 200000 sessions x their first k requests (the stored paths of a session are
   not truncated: features are defined on the full path). Measured worst cases (synthetic floods, one
-  process each; see `docs/status-2026-11-24-bounded-memory.md`): 269 MB for 300 rotating hosts with
+  process each; internal evaluation report): 269 MB for 300 rotating hosts with
   unique paths at the defaults, 122 MB with 64 unknown hosts; 166 MB for 200000 sessions, 90 MB for
   100000; sessions with 2000-byte URLs cost ~3 KB each.
 

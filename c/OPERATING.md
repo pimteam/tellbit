@@ -7,7 +7,12 @@ User-Agent or path.
 ## 1. Requirements
 - Linux (x86_64 or aarch64), a C compiler and `make` to build (or copy a binary built for the same architecture), `gzip` for `--replay-rotated`.
 - nginx access log with the fields `$host $remote_addr $time_local $request $status $body_bytes_sent $http_referer $http_user_agent`
-  and, for the best match with the training data, `$request_time` and `$upstream_response_time` (format `extended`; see `README.md`).
+  and, for the best match with the training data, `$request_time` and `$upstream_response_time` (format `extended`; see `README.md`). A ready nginx block:
+  ```nginx
+  log_format tellbit '$host $remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent '
+                     '"$http_referer" "$http_user_agent" rt=$request_time urt=$upstream_response_time';
+  access_log /var/log/nginx/access.log tellbit;
+  ```
   Check one line against the format before the first start: `tinybotd` counts unparsable lines (`unparsable` in the stats line; it should stay near 0).
 - The files `model/tellbit-v1-k5.txt` and `model/path-table-v2.tsv` (hashed path table: no path strings, only SHA-256 prefixes with counts) from the project (in this repository, not part of the C sources). The older v1 path tables (path strings) are still accepted and give identical results.
 
