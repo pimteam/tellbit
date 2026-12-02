@@ -8,6 +8,8 @@ Model `tellbit-v1` (k = 5). All benchmark figures below come from internal evalu
 
 Tellbit is a small gradient-boosted decision tree model (LightGBM, 300 trees, ~1 MB text file, 67 numeric features) that predicts whether an HTTP session is a vulnerability scanner or brute-force bot from its **first k = 5 requests**. It runs without Python or a GPU: a C library (`libtinybot`) and a daemon (`tinybotd`) read nginx access logs, compute features on the fly, and write one JSON line with a score per session. In shadow mode, the daemon only logs decisions and never touches live traffic.
 
+Evaluation: one training server (out-of-fold, grouped by site) and two holdout servers scored without retraining (Section 5).
+
 Operating points (k = 5):
 - **flag**: score >= 0.9579 (0.1% false-positive rate on calibration data)
 - **watch**: score >= 0.3754 (1% false-positive rate on calibration data)
@@ -95,7 +97,7 @@ Read these carefully before deploying Tellbit:
 9. **Adaptive adversaries.** The model has not been evaluated against attackers who actively tailor their traffic to evade it.
 
 ### Pending evidence
-The current release has not yet completed a full 14-day shadow run (shadow figures above reflect the first two days), a large-scale manual precision audit, or validation on non-WordPress stacks and third-party operators.
+The current release has not yet completed a full 14-day shadow run (the shadow figures in Limitation 1 reflect the first two days; the Server C comparison in Section 5 replays one snapshot offline), a large-scale manual precision audit, or validation on non-WordPress stacks and third-party operators.
 
 ## 8. Privacy
 
