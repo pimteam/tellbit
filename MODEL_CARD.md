@@ -60,6 +60,20 @@ Evaluated with the final model and fixed thresholds calibrated on Server A:
 - **Sample-size caveat:** Server B has relatively few good sessions, so 0.1% FPR corresponds to only 2 sessions and yields a wider uncertainty band.
 - **Bounded memory impact:** Enforcing the default cap of 3,000 tracked paths per host leaves performance virtually unchanged (Server A @0.1%: 26 FP / 94.1% recall vs. 27 FP / 94.0% unlimited; Server B @0.1%: 4 FP / 90.4% recall vs. 2 FP / 90.3% unlimited).
 
+### Server C (second holdout, no retraining, k = 5)
+A single WordPress site with member logins behind nginx and a FastCGI cache, evaluated offline with the final model and the same fixed thresholds, host-local counters simulated online from past traffic only. The window is 10.9 days (about 1.5 million requests; 29,396 sessions with at least 5 requests; 7,871 good, 530 bad, 2,867 declared-bot sessions). The site deliberately answers some crawlers (for example Bingbot) with HTTP 403.
+
+| Operating point | FPR | Recall | 95% CI (recall) |
+|---|---|---|---|
+| flag (>= 0.9579) | 0.457% (36 FP) | 92.1% | [89.7%, 94.4%] |
+| watch (>= 0.3754) | 11.7% (922 FP) | 98.1% | [97.0%, 99.1%] |
+| calibrated @0.1% | 0.1% by construction | 89.6% | [86.6%, 92.3%] |
+
+- **The false positives are almost all one policy effect.** 35 of the 36 `flag` false positives and 870 of the 922 `watch` false positives are verified-Bingbot sessions whose requests were all answered with HTTP 403 by the site's own policy (see Limitation 1). Without them the `flag` FPR is about 0.016% (1 of 6,192 human sessions). Do not use the `watch` level as a warning level on a site that blocks crawlers with 403.
+- **Misses:** brute-force logins are the weakest class (77.4% recall at the calibrated 0.1% point with whole-window host counters, scanners 93.4%).
+- **Unlabeled flags reviewed by hand.** Over the same period a shadow run flagged 1,339 sessions; 593 (44%) had no label (the rules neither call them good nor bad). A manual look at 40 of them (a small sample, not a precision estimate) found no ordinary-visitor behavior: 18 repeated login-attempt chains, 9 probes for web shells, 6 repeated batch-API POST sequences, 2 favicon scans, and 5 unclear crawler-like sessions. These sessions are therefore likely bot traffic that the v6 labels do not cover, which means the real precision of `flag` on this site is probably higher than the table suggests.
+- **Shadow versus offline.** The daemon's decisions matched the offline sessions 100% by (time, byte offset); the shadow score equalled the offline decision-time score at the same level for 99.3% of sessions.
+
 ## 6. Speed and memory (C implementation)
 
 - **Numerical parity:** On each architecture (`x86_64` and `aarch64`, tested separately) the C runtime produces floats bit-identical to the Python reference (0 differences on golden tests; fuzzing and ASan/UBSan clean). Between the two architectures the scores can differ in the last bits (see Section 9).
@@ -70,7 +84,7 @@ Evaluated with the final model and fixed thresholds calibrated on Server A:
 
 Read these carefully before deploying Tellbit:
 
-1. **Cannot separate site policy from scanner behavior.** Only HTTP 444 and 429 are masked as local policy. In the training data, 403 is strongly associated with scanners (71% of sessions whose k-th request returns 403, versus 0.5% for declared bots and verified crawlers). Sites that intentionally return 403 to specific crawlers or clients will see those clients scored like scanners. Over the first two days of a shadow run on one such server, 12.9% of `flag` decisions and 54% of `watch` decisions were declared bots receiving 403s. Always check the `declared_bot` field when reviewing output, and do not auto-block on the model score alone on such sites. A planned update adds an optional log field for policy blocks so policy 403s can be masked like 444 and 429.
+1. **Cannot separate site policy from scanner behavior.** Only HTTP 444 and 429 are masked as local policy. In the training data, 403 is strongly associated with scanners (71% of sessions whose k-th request returns 403, versus 0.5% for declared bots and verified crawlers). Sites that intentionally return 403 to specific crawlers or clients will see those clients scored like scanners. Over the first two days of a shadow run on one such server, 12.9% of `flag` decisions and 54% of `watch` decisions were declared bots receiving 403s. Always check the `declared_bot` field when reviewing output, and do not auto-block on the model score alone on such sites. On a second site that answers Bingbot with 403 by policy (Server C, Section 5), 35 of 36 `flag` and 870 of 922 `watch` false positives were such sessions. A planned update adds an optional log field for policy blocks so policy 403s can be masked like 444 and 429.
 2. **Hindsight labels are not human ground truth.** Reported recall measures agreement with the v6 rules; real-world precision on a new site is unknown until reviewed. An initial manual review of ~30 flagged and watch cases on one site found scanners in the top score band, while lower bands mixed blocked crawlers, a mail client prefetching images, and humans hitting cached assets only (a small, biased sample, not a formal precision estimate).
 3. **Single operator.** All training, holdout, and shadow data come from servers managed by one operator. Generalization to other environments is untested.
 4. **WordPress-heavy traffic mix.** The model was trained and evaluated primarily on WordPress / PHP sites behind nginx. Other application stacks are untested.
