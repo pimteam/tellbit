@@ -53,8 +53,9 @@ hash of the IP) to separate and group. Review cases **on the server** with `stre
 
 ## 6. Restart, upgrade, rotation
 - Upgrade: copy the new binary, `systemctl restart tinybotd`. A state of the same format and seed is loaded; with `--replay-rotated` the daemon reads the rotated logs from the
-  state's time on. **Known behaviour:** lines of the state's last second are read again and a state that had to be discarded makes the replay **write the old decisions again**
-  into the decisions file (duplicates). When a state was discarded, filter by time or start a fresh file.
+  state's time on. The daemon appends to the decisions file and reads its end at start: a decision that is already in the file (an older time, or the same second and session) is not
+  written again, also when the state had to be discarded (`tinybotd: ... suppressed N decisions already in the output file` on stderr). If you want a fresh start, rotate or empty
+  the decisions file before the restart; a file that contains decisions from a later time than your log (for example from another log) suppresses everything older.
 - nginx log rotation: detected by inode / truncation; the old file is drained first.
 - Stop: SIGTERM saves the state. `Restart=on-failure` restarts after a crash; a restart loop cannot be caused by a bad state file (it is moved aside).
 

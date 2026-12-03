@@ -300,6 +300,30 @@ def main():
     assert r.returncode == 0 and "starting empty" in r.stderr
     print("11. salt file: 16 random bytes, mode 0600, same file -> same hashes, other file -> other hashes; "
           "a state written with another seed (or a damaged one) is moved aside and the daemon starts empty")
+
+    # 12. restart without duplicates: the output file is appended to; nothing already in it is written again
+    out12 = tmp / "o12.jsonl"
+    st12 = tmp / "state12b.bin"
+    r = run(["--replay-rotated"], rot / "access.log", out12, st12)
+    assert r.returncode == 0, r.stderr
+    full12 = [json.dumps(x, sort_keys=True) for x in read_out(out12)]
+    n12 = len(full12)
+    r = run(["--replay-rotated"], rot / "access.log", out12, st12)  # restart with the state
+    assert r.returncode == 0, r.stderr
+    assert len(read_out(out12)) == n12, (len(read_out(out12)), n12)
+    st12.unlink()                                                    # state lost: the whole replay runs again
+    r = run(["--replay-rotated"], rot / "access.log", out12, st12)
+    assert r.returncode == 0 and "suppressed" in r.stderr, r.stderr
+    assert len(read_out(out12)) == n12, (len(read_out(out12)), n12)
+    lines12 = out12.read_text().splitlines(keepends=True)            # the last 7 decisions are missing from the file
+    out12b = tmp / "o12b.jsonl"
+    out12b.write_text("".join(lines12[:-7]))
+    r = run(["--replay-rotated"], rot / "access.log", out12b)
+    assert r.returncode == 0, r.stderr
+    again = [json.dumps(x, sort_keys=True) for x in read_out(out12b)]
+    assert sorted(again) == sorted(full12), (len(again), n12)      # the missing ones are written, no duplicates
+    print(f"12. restart with the output file kept: no duplicates after a restart with state ({n12:,} decisions stay), "
+          f"after a lost state, and a file missing its last 7 decisions is completed exactly")
     print("ALL TINYBOTD CHECKS PASSED")
 
 

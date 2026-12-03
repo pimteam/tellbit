@@ -18,6 +18,8 @@
  *
  * State is saved atomically on SIGTERM/SIGINT/exit and every --state-interval seconds, and
  * loaded at start if present; lines older than the loaded state are skipped on replay.
+ * The output file is appended to; its end is read at start and decisions already in it (older time, or the same second
+ * and session) are not written again, so a restart or a replay after a lost state leaves no duplicates.
  * --replay-rotated reads LOG.N.gz / LOG.N (oldest first) and LOG from its start before
  * following, so a restart or a first start has warm host-local counters.
  */
@@ -164,6 +166,8 @@ static int src_close(Src *s) {
 }
 
 /* ---- decision output ---- */
+#define FLOOR_MAX 4096
+#define TAIL_BYTES (256 * 1024)
 typedef struct {
     tb *t;
     FILE *out;
@@ -173,6 +177,12 @@ typedef struct {
     FILE *action;               /* optional action log (flag decisions with the client IP) */
     long action_max_age;        /* seconds; 0 = no limit */
     unsigned long long action_lines, action_skipped;
+    /* restart without duplicates: decisions older than the last one already in the output file, and
+     * decisions of that same second whose session is already there, are not written again */
+    long long emit_floor;
+    unsigned n_floor;
+    uint64_t floor_sessions[FLOOR_MAX][2];
+    unsigned long long suppressed;
 } Ctx;
 
 /* The client address of a log line: field 2 of the "extended" format (field 1 is the host), field 1
@@ -235,9 +245,64 @@ static void json_str(FILE *out, const char *s) { /* ASCII-safe JSON string body 
     }
 }
 
+/* Reads the end of an existing decisions file: the time of its last complete line becomes the emit floor, and the
+ * sessions of all lines with that time are remembered. Nothing is done for stdout or a missing / empty file. */
+static void load_emit_floor(Ctx *c, const char *path) {
+    c->emit_floor = 0; c->n_floor = 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return; }
+    long size = ftell(f);
+    long from = size > TAIL_BYTES ? size - TAIL_BYTES : 0;
+    if (size <= 0 || fseek(f, from, SEEK_SET) != 0) { fclose(f); return; }
+    char *buf = malloc((size_t)(size - from) + 1);
+    if (!buf) { fclose(f); return; }
+    size_t n = fread(buf, 1, (size_t)(size - from), f);
+    fclose(f);
+    buf[n] = 0;
+    char *start = buf;
+    if (from > 0) { char *nl = memchr(buf, '\n', n); if (!nl) { free(buf); return; } start = nl + 1; }
+    /* pass 1: the last complete line's time; pass 2: sessions of the lines at that time */
+    for (int pass = 0; pass < 2; pass++) {
+        for (char *ln = start; ln < buf + n;) {
+            char *end = memchr(ln, '\n', (size_t)(buf + n - ln));
+            if (!end) break; /* incomplete last line */
+            *end = 0;
+            const char *tm = strstr(ln, "{\"time\":");
+            if (tm == ln) {
+                long long tv = atoll(ln + 8);
+                if (pass == 0) { if (tv > c->emit_floor) c->emit_floor = tv; }
+                else if (tv == c->emit_floor && c->n_floor < FLOOR_MAX) {
+                    const char *s = strstr(ln, "\"session\":\"");
+                    if (s && strlen(s + 11) >= 32) {
+                        char hi[17], lo[17];
+                        memcpy(hi, s + 11, 16); hi[16] = 0;
+                        memcpy(lo, s + 27, 16); lo[16] = 0;
+                        c->floor_sessions[c->n_floor][0] = strtoull(hi, NULL, 16);
+                        c->floor_sessions[c->n_floor][1] = strtoull(lo, NULL, 16);
+                        c->n_floor++;
+                    }
+                }
+            }
+            *end = '\n';
+            ln = end + 1;
+        }
+    }
+    free(buf);
+}
+
+static int already_written(const Ctx *c, const tb_decision *d) {
+    if ((long long)d->time < c->emit_floor) return 1;
+    if ((long long)d->time == c->emit_floor)
+        for (unsigned i = 0; i < c->n_floor; i++)
+            if (c->floor_sessions[i][0] == d->session[0] && c->floor_sessions[i][1] == d->session[1]) return 1;
+    return 0;
+}
+
 static void handle_line(Ctx *c, const char *line, size_t len, uint64_t offset, const char *logname) {
     tb_decision d;
     if (tb_observe(c->t, c->format, line, len, &d) != 1) return;
+    if (already_written(c, &d)) { c->suppressed++; return; }
     c->decisions++;
     const char *level = "none";
     if (!isnan(d.score) && d.score >= c->flag_thr) { level = "flag"; c->flagged++; }
@@ -303,6 +368,8 @@ static void print_stats(const tb *t, const Ctx *c, const char *what) {
             s.hosts_released, s.overflow_lines, s.alloc_failures);
     if (c->action)
         fprintf(stderr, "tinybotd: %s action log: lines %llu skipped %llu\n", what, c->action_lines, c->action_skipped);
+    if (c->suppressed)
+        fprintf(stderr, "tinybotd: %s suppressed %llu decisions already in the output file\n", what, c->suppressed);
 }
 
 static void usage(void) {
@@ -410,6 +477,8 @@ int main(int argc, char **argv) {
         }
     }
 
+    static Ctx ctx_init; /* zeroed; holds the emit floor read from the end of an existing output file */
+    if (strcmp(outp, "-")) load_emit_floor(&ctx_init, outp);
     FILE *out = strcmp(outp, "-") ? fopen(outp, "a") : stdout;
     if (!out) { fprintf(stderr, "tinybotd: cannot open %s\n", outp); return 1; }
     struct sigaction sa;
@@ -425,7 +494,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "tinybotd: cannot open action log %s: %s\n", action_path, strerror(errno));
         return 1;
     }
-    Ctx ctx = {t, out, format, flag_thr, watch_thr, 0, 0, 0, action, action_max_age, 0, 0};
+    Ctx ctx = ctx_init;
+    ctx.t = t; ctx.out = out; ctx.format = format; ctx.flag_thr = flag_thr; ctx.watch_thr = watch_thr;
+    ctx.action = action; ctx.action_max_age = action_max_age;
     int rc = 0;
 
     if (replay) { /* oldest rotated file first */
