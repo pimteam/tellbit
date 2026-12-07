@@ -25,7 +25,13 @@ Before installing anything, check that your nginx log has the fields Tellbit nee
 It prints how many lines the parser accepts, how many sessions of 5 requests it saw, the flag / watch shares and a per-host table (counts only: no IP, user agent or path), and if the format
 does not match it says what is missing and prints the `log_format` to add. Exit status 0 = fine, 1 = format problem, 2 = usage / installation problem.
 
-## 2. Build and install
+## 2. Install: the Debian / Ubuntu package, or build from source
+**Package** (amd64 and arm64, from the GitHub release page; see the Quick start in `README.md`): `sudo apt install ./tellbit_VERSION_ARCH.deb`. It installs the daemon (`/usr/bin/tinybotd`, linked statically,
+so it does not depend on your glibc), `tellbit-check` and `tellbit-setup`, the model files (`/usr/share/tellbit/`), the systemd unit, the logrotate rule and `/etc/tellbit/tellbit.conf`, creates the user `tinybot`
+(group `adm` reads the logs) and does **not** start anything: continue with the `tellbit-setup`, `tellbit-check` and `systemctl enable --now tinybotd` steps below. An upgrade restarts the service if it was running.
+`apt remove tellbit` keeps `/etc/tellbit/` (your settings), `apt purge tellbit` also deletes the state and the decisions (`/var/lib/tinybot`, `/var/log/tinybot`).
+**From source:**
+
 ```
 cd c && make                                   # build/tinybotd (library + daemon)
 sudo ./install-tinybotd.sh --model ../model/tellbit-v1-k5.txt --path-table ../model/path-table-v2.tsv

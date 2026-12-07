@@ -8,7 +8,44 @@ Read `MODEL_CARD.md` before wiring the scores into anything automated. It covers
 
 ## Quick start
 
-First make nginx write the log format the daemon reads (called `extended`; reload nginx afterwards):
+### Debian / Ubuntu (amd64 or arm64): the package
+
+Download the package for your architecture from the [latest release](https://github.com/pimteam/tellbit/releases/latest) and install it:
+
+```bash
+VERSION=1.1.0; ARCH=$(dpkg --print-architecture)       # amd64 or arm64
+curl -LO https://github.com/pimteam/tellbit/releases/download/v$VERSION/tellbit_${VERSION}_$ARCH.deb
+curl -LO https://github.com/pimteam/tellbit/releases/download/v$VERSION/SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS               # must say OK
+sudo apt install ./tellbit_${VERSION}_$ARCH.deb
+```
+
+Then, on the web server:
+
+```bash
+sudo tellbit-setup                         # shows the sites it finds in your nginx configuration; changes nothing
+sudo tellbit-setup --write --write-nginx   # writes /etc/tellbit/ and the Tellbit log format + access_log (runs nginx -t)
+sudo systemctl reload nginx                # the Tellbit log starts to fill
+tellbit-check /var/log/nginx/tellbit.log   # after some traffic: is the format right, and what would it flag?
+sudo systemctl enable --now tinybotd       # shadow mode: it only writes decisions to /var/log/tinybot/decisions.jsonl
+```
+
+`tellbit-check` also works on a log you already have, before you install anything else. Settings live in `/etc/tellbit/tellbit.conf`; the guide is `/usr/share/doc/tellbit/OPERATING.md` (also `c/OPERATING.md` here).
+Tellbit never blocks anything: it writes one decision per session. Read the flags on your own server before you act on them.
+
+**Tellbit reads only the `extended` (or `timed`) format, not `combined`.** Do not replace the log format you already use: add a second `access_log` with this format and keep the old one, so that fail2ban filters, GoAccess, awstats and other tools that parse your existing log keep working. nginx allows several `access_log` directives in one block. One trap: a `server` block that has its own `access_log` does not inherit the one from `http`, so add the second line there too (and note that `access_log off;` in a location also switches this log off for it). Lines written before you add the format cannot be replayed, because older logs have no `$host`; the daemon starts cold and warms its host-local counters over the first days.
+
+### From source (any Linux)
+
+```bash
+cd c && make                                 # builds c/build/libtinybot.so and c/build/tinybotd (C11, libm only)
+cd .. && python3 stream/golden_public_v1.py  # generates a synthetic log, runs tinybotd, checks testdata/synthetic-v1.expected.tsv
+
+cd c && sudo ./install-tinybotd.sh --model ../model/tellbit-v1-k5.txt --path-table ../model/path-table-v2.tsv
+sudo tellbit-setup --write --write-nginx && sudo systemctl reload nginx     # then tellbit-check and enable, as above
+```
+
+Or run the daemon by hand on a log in the `extended` format (the nginx lines `tellbit-setup` adds):
 
 ```nginx
 log_format tellbit '$host $remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent '
@@ -16,20 +53,13 @@ log_format tellbit '$host $remote_addr - $remote_user [$time_local] "$request" $
 access_log /var/log/nginx/tellbit.log tellbit;   # in addition to your existing access_log
 ```
 
-**Tellbit reads only the `extended` (or `timed`) format, not `combined`.** Do not replace the log format you already use: add a second `access_log` with this format and keep the old one, so that fail2ban filters, GoAccess, awstats and other tools that parse your existing log keep working. nginx allows several `access_log` directives in one block. One trap: a `server` block that has its own `access_log` does not inherit the one from `http`, so add the second line there too (and note that `access_log off;` in a location also switches this log off for it). Lines written before you add the format cannot be replayed, because older logs have no `$host`; the daemon starts cold and warms its host-local counters over the first days.
-
-Then build, test and run:
-
 ```bash
-cd c && make                                 # builds c/build/libtinybot.so and c/build/tinybotd (C11, libm only)
-cd .. && python3 stream/golden_public_v1.py  # generates a synthetic log, runs tinybotd, checks testdata/synthetic-v1.expected.tsv
-
 c/build/tinybotd --log /var/log/nginx/tellbit.log --format extended \
     --model model/tellbit-v1-k5.txt --path-table model/path-table-v2.tsv \
     --server-names names.txt --out decisions.jsonl
 ```
 
-`names.txt` should list your hostnames, one per line. See `c/OPERATING.md` for deployment details and `c/README.md` for the library and daemon reference. A sample systemd unit, installer, and logrotate config are also in `c/`.
+`names.txt` lists your hostnames, one per line. See `c/OPERATING.md` for deployment details and `c/README.md` for the library and daemon reference.
 
 ### Banning with fail2ban (experimental)
 The model does not ban anything by itself. For people who want to act on the flags, `tinybotd --action-log` writes the client IP of every `flag` decision to a separate local file, and `c/fail2ban/` has an example filter and a disabled jail. Run in shadow mode first and read the flags before enabling a ban, because sites that deliberately answer some crawlers with 403 produce flags for them (the filter skips `declared_bot=1` by default). See `c/OPERATING.md`, section 8.
