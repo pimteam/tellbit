@@ -1,0 +1,143 @@
+#!/bin/sh
+# tellbit-check: try Tellbit on an existing nginx access log before installing anything.
+#
+#   tellbit-check LOG [--lines N] [--format extended|timed] [--hosts "a.org b.org"]
+#                     [--binary FILE] [--model FILE] [--path-table FILE] [--keep]
+#
+# It scores the last N lines (default 100000) of LOG with the real daemon (one pass, output into a private
+# temporary directory that is removed afterwards) and tells you:
+#   - whether the log has the fields Tellbit needs (the share of lines the parser accepts),
+#   - how many sessions of 5 or more requests it saw and how many were flagged / watched,
+#   - per host group: sessions, flags, watches (counts only; no IP, no user agent and no path is printed).
+# Exit status: 0 = the log format is fine, 1 = the format does not match (the expected nginx log_format is printed),
+# 2 = a usage or installation problem.
+# Needs: sh, awk, tail, mktemp, and the built tinybotd (cd c && make) with the model files.
+set -eu
+LC_ALL=C; export LC_ALL   # decimal point, sort order
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+LOG=; LINES=100000; FORMAT=; HOSTS=; BIN=${TELLBIT_BIN:-}; MODEL=; TABLE=; KEEP=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    --lines) LINES=$2; shift 2;;
+    --format) FORMAT=$2; shift 2;;
+    --hosts) HOSTS=$2; shift 2;;
+    --binary) BIN=$2; shift 2;;
+    --model) MODEL=$2; shift 2;;
+    --path-table) TABLE=$2; shift 2;;
+    --keep) KEEP=1; shift;;
+    -h|--help) sed -n 2,14p "$0"; exit 0;;
+    -*) echo "unknown option $1" >&2; exit 2;;
+    *) [ -z "$LOG" ] && LOG=$1 || { echo "one log file only" >&2; exit 2; }; shift;;
+  esac
+done
+[ -n "$LOG" ] || { sed -n 2,14p "$0" >&2; exit 2; }
+[ -r "$LOG" ] || { echo "cannot read $LOG" >&2; exit 2; }
+case $LINES in ''|*[!0-9]*) echo "--lines must be a number" >&2; exit 2;; esac
+case $FORMAT in ''|extended|timed) ;; *) echo "--format must be extended or timed" >&2; exit 2;; esac
+
+first_existing() { for f in "$@"; do [ -n "$f" ] && [ -f "$f" ] && { echo "$f"; return 0; }; done; return 1; }
+[ -n "$BIN" ] || BIN=$(first_existing "$HERE/build/tinybotd" /opt/tinybot/bin/tinybotd /usr/lib/tellbit/tinybotd || true)
+[ -n "$MODEL" ] || MODEL=$(first_existing "$HERE/../model/tellbit-v1-k5.txt" /opt/tinybot/model/tellbit-v1-k5.txt /usr/share/tellbit/tellbit-v1-k5.txt || true)
+[ -n "$TABLE" ] || TABLE=$(first_existing "$HERE/../model/path-table-v2.tsv" /opt/tinybot/model/path-table-v2.tsv /usr/share/tellbit/path-table-v2.tsv || true)
+[ -n "$BIN" ] && [ -x "$BIN" ] || { echo "tinybotd not found: run 'make' in c/ or pass --binary" >&2; exit 2; }
+[ -n "$MODEL" ] || { echo "model file not found: pass --model" >&2; exit 2; }
+[ -n "$TABLE" ] || { echo "path table not found: pass --path-table" >&2; exit 2; }
+
+T=$(mktemp -d "${TMPDIR:-/tmp}/tellbit-check.XXXXXX")
+chmod 700 "$T"
+cleanup() { if [ "$KEEP" -eq 0 ]; then rm -rf "$T"; else echo "kept: $T (it holds hashes only, but it is server-private)"; fi; }
+trap cleanup EXIT INT TERM
+
+tail -n "$LINES" "$LOG" > "$T/sample.log"
+N=$(wc -l < "$T/sample.log" | tr -d ' ')
+[ "$N" -gt 0 ] || { echo "the log is empty" >&2; exit 2; }
+FIRST=$(awk 'NF { print; exit }' "$T/sample.log" | cut -c1-200 | sed -E 's/[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/x.x.x.x/g')
+
+# What does a line look like? timed: ... host=H url="..." rt=; extended: "host ip - user [time] ..."; combined: "ip - user [time] ...".
+SHAPE=$(awk 'NF {
+  ip = "^([0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+|[0-9a-fA-F:]+:[0-9a-fA-F:]+)$"
+  if ($0 ~ / host=[^ ]+ url="/) { print "timed"; exit }
+  if ($2 ~ ip && $3 == "-") { print "extended"; exit }
+  if ($1 ~ ip && $2 == "-") { print "combined"; exit }
+  print "unknown"; exit }' "$T/sample.log")
+
+if [ -n "$HOSTS" ]; then
+  for h in $HOSTS; do echo "$h"; done > "$T/names.txt"
+elif [ "$SHAPE" = extended ]; then
+  # every host name with at least 5 requests in the sample, lower case, without a port
+  awk '{ h = tolower($1); sub(/:[0-9]+$/, "", h); c[h]++ } END { for (h in c) if (c[h] >= 5) print h }' \
+      "$T/sample.log" | head -n 500 > "$T/names.txt"
+else
+  : > "$T/names.txt"
+fi
+[ -s "$T/names.txt" ] || echo "example.invalid" > "$T/names.txt"
+
+run_daemon() { # $1 = format; sets L (lines), U (unparsable), D (decisions), F (flag), W (watch)
+  : > "$T/dec.jsonl"; rm -f "$T/state.bin"
+  "$BIN" --log "$T/sample.log" --format "$1" --model "$MODEL" --path-table "$TABLE" \
+         --server-names "$T/names.txt" --k 5 --window-days 30 --salt-file "$T/salt" \
+         --out "$T/dec.jsonl" 2> "$T/err" || true
+  FINAL=$(grep '^tinybotd: final' "$T/err" | tail -n 1 || true)
+  L=$(echo "$FINAL" | sed -n 's/.* lines \([0-9]*\) unparsable.*/\1/p')
+  U=$(echo "$FINAL" | sed -n 's/.*unparsable \([0-9]*\) skipped.*/\1/p')
+  D=$(echo "$FINAL" | sed -n 's/.* decisions \([0-9]*\) flag.*/\1/p')
+  F=$(echo "$FINAL" | sed -n 's/.* flag \([0-9]*\) watch.*/\1/p')
+  W=$(echo "$FINAL" | sed -n 's/.* watch \([0-9]*\) |.*/\1/p')
+  : "${L:=0}" "${U:=0}" "${D:=0}" "${F:=0}" "${W:=0}"
+}
+
+if [ -n "$FORMAT" ]; then
+  USED=$FORMAT; run_daemon "$USED"
+else
+  USED=extended; run_daemon extended
+  if [ "$L" -gt 0 ] && [ $((U * 5)) -gt "$L" ]; then   # more than 20 % rejected: try the other format
+    BL=$L; BU=$U; BD=$D; BF=$F; BW=$W
+    run_daemon timed
+    if [ "$U" -ge "$BU" ]; then L=$BL; U=$BU; D=$BD; F=$BF; W=$BW; USED=extended; run_daemon extended; else USED=timed; fi
+  fi
+fi
+
+pct() { awk -v a="$1" -v b="$2" 'BEGIN { if (b > 0) printf "%.1f%%", 100 * a / b; else printf "n/a" }'; }
+OK=$((L - U))
+echo "Tellbit check of $LOG (last $N lines, format tried: $USED)"
+echo "  first line (IPs masked): $FIRST"
+echo "  lines accepted by the parser: $OK of $L ($(pct "$OK" "$L"))"
+
+if [ "$L" -eq 0 ] || [ $((U * 100)) -gt $((L)) ]; then
+  echo
+  echo "PROBLEM: more than 1 % of the lines do not match the format Tellbit reads."
+  case $SHAPE in
+    combined) echo "  This looks like nginx's default 'combined' format: it has no \$host field (Tellbit needs it first, and the request time).";;
+    timed) echo "  The line looks like the 'timed' format, but some of its fields (host=, url=, rt=) are missing.";;
+    extended) echo "  The line starts like the extended format, but some fields are missing or in another order (check the quotes and the rt=/urt= fields at the end).";;
+    *) echo "  The first line does not look like an nginx access log line.";;
+  esac
+  cat <<'EOF'
+  Add a second access log in this format (keep your existing one), reload nginx, wait for some traffic, and run this check on the new file:
+
+    log_format tellbit '$host $remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent '
+                       '"$http_referer" "$http_user_agent" rt=$request_time urt=$upstream_response_time';
+    access_log /var/log/nginx/tellbit.log tellbit;
+EOF
+  exit 1
+fi
+
+echo "  sessions with 5 or more requests (one decision each): $D"
+echo "  flag (>= 0.9579): $F ($(pct "$F" "$D"))   watch (>= 0.3754): $W ($(pct "$W" "$D"))"
+echo "  host groups (sessions / flag / watch):"
+awk '{
+  h = ""; l = ""
+  if (match($0, /"host":"[^"]*"/)) h = substr($0, RSTART + 8, RLENGTH - 9)
+  if (match($0, /"level":"[a-z]*"/)) l = substr($0, RSTART + 9, RLENGTH - 10)
+  n[h]++; if (l == "flag") f[h]++; if (l == "watch") w[h]++
+} END { for (h in n) printf "%d\t%d\t%d\t%s\n", n[h], f[h] + 0, w[h] + 0, h }' "$T/dec.jsonl" |
+  sort -t "$(printf '\t')" -k1,1nr | head -n 15 | awk -F '\t' '{ printf "    %-40s %6d %6d %6d\n", $4, $1, $2, $3 }'
+if [ "$D" -eq 0 ]; then
+  echo "  No session has 5 requests in this sample: try a longer log (--lines) or a busier period."
+fi
+echo
+echo "OK: the log format matches. Reading the numbers: a flag is evidence about the first five requests, not a verdict."
+echo "A busy WordPress site often sees 5-30 % flags (scanners, comment spam); a site that blocks crawlers with 403 will flag them."
+echo "Next: see OPERATING.md (shadow mode first, review cases on the server before any blocking)."
+exit 0

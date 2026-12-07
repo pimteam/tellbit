@@ -17,6 +17,14 @@ User-Agent or path.
   Check one line against the format before the first start: `tinybotd` counts unparsable lines (`unparsable` in the stats line; it should stay near 0).
 - The files `model/tellbit-v1-k5.txt` and `model/path-table-v2.tsv` (hashed path table: no path strings, only SHA-256 prefixes with counts) from the project (in this repository, not part of the C sources). The older v1 path tables (path strings) are still accepted and give identical results.
 
+## 1a. Try it on your log first
+Before installing anything, check that your nginx log has the fields Tellbit needs and see what it would flag (`cd c && make` first; needs only `sh`, `awk` and the built `tinybotd`):
+```
+./tellbit-check /var/log/nginx/tellbit.log          # the last 100,000 lines; --lines N, --hosts "a.org b.org", --format timed
+```
+It prints how many lines the parser accepts, how many sessions of 5 requests it saw, the flag / watch shares and a per-host table (counts only: no IP, user agent or path), and if the format
+does not match it says what is missing and prints the `log_format` to add. Exit status 0 = fine, 1 = format problem, 2 = usage / installation problem.
+
 ## 2. Build and install
 ```
 cd c && make                      # build/tinybotd (library + daemon)
