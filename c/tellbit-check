@@ -37,7 +37,7 @@ case $LINES in ''|*[!0-9]*) echo "--lines must be a number" >&2; exit 2;; esac
 case $FORMAT in ''|extended|timed) ;; *) echo "--format must be extended or timed" >&2; exit 2;; esac
 
 first_existing() { for f in "$@"; do [ -n "$f" ] && [ -f "$f" ] && { echo "$f"; return 0; }; done; return 1; }
-[ -n "$BIN" ] || BIN=$(first_existing "$HERE/build/tinybotd" /opt/tinybot/bin/tinybotd /usr/lib/tellbit/tinybotd || true)
+[ -n "$BIN" ] || BIN=$(first_existing "$HERE/build/tinybotd" /usr/bin/tinybotd /opt/tinybot/bin/tinybotd || true)
 [ -n "$MODEL" ] || MODEL=$(first_existing "$HERE/../model/tellbit-v1-k5.txt" /opt/tinybot/model/tellbit-v1-k5.txt /usr/share/tellbit/tellbit-v1-k5.txt || true)
 [ -n "$TABLE" ] || TABLE=$(first_existing "$HERE/../model/path-table-v2.tsv" /opt/tinybot/model/path-table-v2.tsv /usr/share/tellbit/path-table-v2.tsv || true)
 [ -n "$BIN" ] && [ -x "$BIN" ] || { echo "tinybotd not found: run 'make' in c/ or pass --binary" >&2; exit 2; }

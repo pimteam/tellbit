@@ -1,0 +1,76 @@
+# Builds the Debian packages (amd64 and arm64, each on a native runner), tries them, and on a version tag
+# attaches them to a GitHub Release. Start it by hand (Actions -> release -> Run workflow) to test a build without a release.
+#
+# To publish a version:  edit VERSION (and CITATION.cff), commit, then
+#     git tag v1.1.0 && git push origin v1.1.0
+# The tag must equal "v" + the content of VERSION.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deb:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tag matches VERSION
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: test "v$(tr -d ' \n' < VERSION)" = "${GITHUB_REF_NAME}"
+
+      - name: Build tools
+        run: sudo apt-get update && sudo apt-get install -y build-essential fakeroot
+
+      - name: Build the package (static daemon)
+        run: c/build-deb.sh --arch ${{ matrix.arch }} --out dist
+
+      - name: Install it and try it on a synthetic log
+        run: |
+          sudo apt-get install -y ./dist/tellbit_*_${{ matrix.arch }}.deb
+          id tinybot
+          python3 stream/make_synthetic_log.py /tmp/sample.log /tmp/names.txt
+          tellbit-check /tmp/sample.log | tee /tmp/check.txt
+          grep -q "OK: the log format matches" /tmp/check.txt
+          sudo apt-get purge -y tellbit
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb-${{ matrix.arch }}
+          path: dist/*.deb
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: deb
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: deb-*
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum *.deb > SHA256SUMS && cat SHA256SUMS
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* --repo "${GITHUB_REPOSITORY}" \
+            --title "Tellbit ${GITHUB_REF_NAME}" \
+            --notes "Debian packages for amd64 and arm64 (install: sudo apt install ./tellbit_VERSION_ARCH.deb, then see /usr/share/doc/tellbit/OPERATING.md). Verify with SHA256SUMS."

@@ -3,6 +3,7 @@ CC      ?= cc
 CFLAGS  ?= -O2
 WARN    = -std=c11 -Wall -Wextra -Wpedantic -Wshadow
 OUT     ?= build
+LDFLAGS ?=
 
 all: $(OUT)/libtinybot.so $(OUT)/libtinybot.a $(OUT)/tinybotd $(OUT)/test_flood
 
@@ -19,7 +20,7 @@ $(OUT)/libtinybot.a: $(OUT)/tinybot.o
 	$(AR) rcs $@ $<
 
 $(OUT)/tinybotd: tinybotd.c $(OUT)/libtinybot.a tinybot.h
-	$(CC) $(CFLAGS) $(WARN) -D_POSIX_C_SOURCE=200809L tinybotd.c $(OUT)/libtinybot.a -lm -o $@
+	$(CC) $(CFLAGS) $(WARN) -D_POSIX_C_SOURCE=200809L tinybotd.c $(OUT)/libtinybot.a -lm $(LDFLAGS) -o $@
 
 $(OUT)/test_flood: test_flood.c $(OUT)/libtinybot.a tinybot.h
 	$(CC) $(CFLAGS) $(WARN) test_flood.c $(OUT)/libtinybot.a -lm -o $@

@@ -105,7 +105,11 @@ END { if (confd) print "CONFD"; if (have_format) print "FORMAT" }
 ' "$TMP/nginx.txt" > "$TMP/parsed.txt"
 
 SITES=$(awk -F '\t' '$1 == "SERVER" && $2 != "-" { n = split($2, a, " "); for (i = 1; i <= n; i++) print a[i] }' "$TMP/parsed.txt" | sort -u | tr '\n' ' ')
-[ -n "$HOSTS" ] && SITES=$HOSTS
+if [ -n "$HOSTS" ]; then
+  SITES=$HOSTS
+else   # the daemon folds www.X into X: list a www. name only when X itself is not a server_name
+  SITES=$(echo $SITES | tr ' ' '\n' | awk 'NF { a[$1] = 1; l[++n] = $1 } END { for (i = 1; i <= n; i++) { h = l[i]; if (h ~ /^www\./ && (substr(h, 5) in a)) continue; printf "%s ", h } }')
+fi
 SITES=$(echo $SITES)   # squeeze blanks
 CONFD=0; grep -q '^CONFD' "$TMP/parsed.txt" && CONFD=1
 HAVE_FORMAT=0; grep -q '^FORMAT' "$TMP/parsed.txt" && HAVE_FORMAT=1

@@ -87,15 +87,14 @@ def main():
     assert r.returncode == 0, r.stderr
     out = r.stdout
     sites = out.split("Sites found (server_name): ")[1].split("\n")[0].split()
-    assert sites == ["blog.example.com", "quiet.example.net", "ready.example.net", "shop.example.org",
-                     "www.shop.example.org"], sites
+    assert sites == ["blog.example.com", "quiet.example.net", "ready.example.net", "shop.example.org"], sites  # www.shop... folded
     assert "should.not.appear" not in out and "wild" not in out
     need = out.split("Add this line to each block:")[1].split("\n\n")[0]
     assert "shop.example.org" in need and "blog.example.com" not in need and "ready.example.net" not in need, need
     off = out.split("access_log off'")[1].split("nginx (http level")[0]
     assert "quiet.example.net" in off and "shop.example.org" not in off, off
     assert "log_format tellbit '$host $remote_addr" in out and "Nothing was changed" in out
-    print("1. nginx dump: 5 sites found (wildcard, regex, '_' and the stream block skipped), the block with its own "
+    print("1. nginx dump: 4 sites found (www. folded, wildcard, regex, '_' and the stream block skipped), the block with its own "
           "access_log is listed, `access_log off` only at server level, nothing written")
 
     dest = tmp / "root"

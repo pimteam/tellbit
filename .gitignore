@@ -4,3 +4,5 @@ __pycache__/
 *.pyc
 c/build/
 c/build-san/
+build-deb/
+dist/
