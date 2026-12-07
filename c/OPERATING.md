@@ -27,15 +27,22 @@ does not match it says what is missing and prints the `log_format` to add. Exit 
 
 ## 2. Build and install
 ```
-cd c && make                      # build/tinybotd (library + daemon)
-./install-tinybotd.sh --model ../model/tellbit-v1-k5.txt --path-table ../model/path-table-v2.tsv \
-                      --hosts "example.org www.example.org"      # as root; add --enable to start
+cd c && make                                   # build/tinybotd (library + daemon)
+sudo ./install-tinybotd.sh --model ../model/tellbit-v1-k5.txt --path-table ../model/path-table-v2.tsv
+sudo tellbit-setup                             # shows the sites it finds in your nginx configuration and what it would write
+sudo tellbit-setup --write --write-nginx       # writes /etc/tellbit/ and /etc/nginx/conf.d/tellbit.conf (log_format + access_log), runs nginx -t
+sudo systemctl reload nginx                    # the Tellbit log starts to fill
+tellbit-check /var/log/nginx/tellbit.log       # after some traffic: is the log format right?
+sudo systemctl enable --now tinybotd && journalctl -u tinybotd -n 20 --no-pager
 ```
-The script creates the user `tinybot` (group `adm` reads the logs), installs everything under `/opt/tinybot`, the systemd unit and the logrotate
-snippet, and never overwrites an existing state, salt or decisions file. Then edit `/etc/systemd/system/tinybotd.service`: `--log`, `--format`,
-the limits (`--max-paths`, `--max-unknown-hosts`, `--max-sessions`) and `MemoryMax`. `--hosts` lists your own server names (one group per site;
-`www.` is stripped); every other Host value is an "unknown host" with its own limited state.
-A dry run into a scratch directory: `DESTDIR=/tmp/x ./install-tinybotd.sh ...`.
+The installer creates the user `tinybot` (group `adm` reads the logs), installs the daemon, model and path table under `/opt/tinybot`, the systemd unit, the logrotate
+snippet, `tellbit-check` and `tellbit-setup` (`/usr/local/bin`) and, if missing, `/etc/tellbit/tellbit.conf`; it never overwrites an existing state, salt, decisions file or `/etc/tellbit/` file.
+`tellbit-setup` reads `nginx -T` (run it as root; or pass a saved dump with `--nginx-config FILE`, or your own list with `--hosts "a.org www.a.org"`) and lists the sites, the server blocks that
+have their own `access_log` (nginx does not inherit a second log into them: add the printed `access_log` line there) and those with `access_log off`. It never reloads nginx.
+**The settings live in `/etc/tellbit/tellbit.conf`** (log file, format, host-names file, `TELLBIT_MAX_PATHS`, `TELLBIT_MAX_UNKNOWN_HOSTS`, `TELLBIT_MAX_SESSIONS`, `TELLBIT_EXTRA_ARGS`); edit it and
+`systemctl restart tinybotd`; the unit itself needs no change (only `MemoryMax` is set there). `/etc/tellbit/server-names.txt` lists your own server names (one group per site; `www.` is stripped);
+every other Host value is an "unknown host" with its own limited state. Debian's logrotate rule for `/var/log/nginx/*.log` also covers `tellbit.log`.
+A dry run into a scratch directory: `DESTDIR=/tmp/x ./install-tinybotd.sh ...` (the same variable works for `tellbit-setup`).
 
 ## 3. Files
 | path | what | notes |
@@ -68,12 +75,12 @@ hash of the IP) to separate and group. Review cases **on the server** with `stre
 - Stop: SIGTERM saves the state. `Restart=on-failure` restarts after a crash; a restart loop cannot be caused by a bad state file (it is moved aside).
 
 ## 7. Removing it
-`systemctl disable --now tinybotd`, delete `/etc/systemd/system/tinybotd.service`, `/etc/logrotate.d/tinybotd`, `/opt/tinybot`, `/var/lib/tinybot`, `/var/log/tinybot`, `userdel tinybot`.
+`systemctl disable --now tinybotd`, delete `/etc/systemd/system/tinybotd.service`, `/etc/logrotate.d/tinybotd`, `/etc/tellbit`, `/usr/local/bin/tellbit-check`, `/usr/local/bin/tellbit-setup`, `/opt/tinybot`, `/var/lib/tinybot`, `/var/log/tinybot`, `userdel tinybot`.
 
 ## 8. Optional (experimental): banning with fail2ban
 `decisions.jsonl` never contains IP addresses; IPs are written only to the optional action log. Nothing here is enabled by default, and **shadow mode comes first**: run for at least a week, read the
 flags (`summarize_decisions_v1.py`, `review_cases_v1.py` on the server), and check how many flags are bots that you block on purpose.
-1. Add `--action-log /var/log/tinybot/action.log` to `ExecStart` (flag decisions only, mode 0600; `--action-max-age 3600` by default so that restarts never re-ban old traffic) and restart.
+1. Add `TELLBIT_EXTRA_ARGS=--action-log /var/log/tinybot/action.log` to `/etc/tellbit/tellbit.conf` (flag decisions only, mode 0600; `--action-max-age 3600` by default so that restarts never re-ban old traffic) and restart.
 2. `install -m 644 tinybotd-action.logrotate /etc/logrotate.d/tinybotd-action` (7 days of history).
 3. Copy `fail2ban/tellbit.conf` to `/etc/fail2ban/filter.d/` and `fail2ban/tellbit-jail.conf` to `/etc/fail2ban/jail.d/tellbit.local`; check with
    `fail2ban-regex /var/log/tinybot/action.log tellbit`; set `enabled = true` only after the review. The filter **skips `declared_bot=1`** lines (sites that answer crawlers with 403 flag many of them);

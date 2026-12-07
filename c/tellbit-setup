@@ -1,0 +1,187 @@
+#!/bin/sh
+# tellbit-setup: find your nginx sites and prepare the Tellbit configuration.
+#
+#   tellbit-setup [--write] [--write-nginx] [--hosts "a.org b.org"] [--log FILE] [--format extended|timed]
+#                 [--nginx-config FILE] [--force]
+#
+# Without options it only PRINTS what it found and what it would write (nothing is changed):
+#   - the sites (server_name values) of your nginx configuration (read with `nginx -T`, or from a saved dump
+#     given with --nginx-config FILE),
+#   - the server blocks that have their own access_log (nginx does not inherit a second log into them: add the
+#     printed `access_log` line to those blocks),
+#   - the log_format and access_log lines for the Tellbit log.
+# --write         writes /etc/tellbit/tellbit.conf and /etc/tellbit/server-names.txt (an existing file is kept
+#                 unless --force; then it is saved as FILE.bak-DATE first). Run as root.
+# --write-nginx   writes /etc/nginx/conf.d/tellbit.conf (log_format + an http-level access_log), checks it with
+#                 `nginx -t` and removes it again if the check fails. It does not reload nginx: run
+#                 `systemctl reload nginx` yourself. Only done if nginx includes conf.d/*.conf.
+# --hosts         use this list instead of the detected sites.
+# DESTDIR (environment) prefixes every written path, for a dry run into a scratch directory.
+set -eu
+LC_ALL=C; export LC_ALL
+
+WRITE=0; WRITE_NGINX=0; HOSTS=; LOG=/var/log/nginx/tellbit.log; FORMAT=extended; NGCONF=; FORCE=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    --write) WRITE=1; shift;;
+    --write-nginx) WRITE_NGINX=1; shift;;
+    --hosts) HOSTS=$2; shift 2;;
+    --log) LOG=$2; shift 2;;
+    --format) FORMAT=$2; shift 2;;
+    --nginx-config) NGCONF=$2; shift 2;;
+    --force) FORCE=1; shift;;
+    -h|--help) sed -n 2,19p "$0"; exit 0;;
+    *) echo "unknown option $1" >&2; exit 2;;
+  esac
+done
+case $FORMAT in extended|timed) ;; *) echo "--format must be extended or timed" >&2; exit 2;; esac
+D=${DESTDIR:-}
+CONFDIR=$D/etc/tellbit
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/tellbit-setup.XXXXXX")
+trap 'rm -rf "$TMP"' EXIT INT TERM
+
+# ---- nginx configuration -> sites, blocks with their own access_log, conf.d include
+if [ -n "$NGCONF" ]; then
+  [ -r "$NGCONF" ] || { echo "cannot read $NGCONF" >&2; exit 2; }
+  cp "$NGCONF" "$TMP/nginx.txt"
+elif command -v nginx >/dev/null 2>&1 && nginx -T > "$TMP/nginx.txt" 2> "$TMP/nginx.err"; then
+  :
+else
+  : > "$TMP/nginx.txt"
+  [ -n "$HOSTS" ] || echo "note: nginx -T did not work (not installed, or run as root?); use --hosts \"a.org b.org\" or --nginx-config FILE" >&2
+fi
+
+# nginx -T prints every included file separately, so a server block of sites-enabled/ stands at the top level of the dump;
+# a block counts when it is at the top level or directly inside http (not inside stream or mail).
+# Output lines: SERVER<TAB>names<TAB>own<TAB>off<TAB>tellbit<TAB>file | CONFD | FORMAT
+awk '
+function trim(s) { gsub(/^[ \t\r]+|[ \t\r]+$/, "", s); return s }
+function stmt(s,    m, w, j, nm) {
+  s = trim(s)
+  if (s == "") return
+  m = split(s, w, /[ \t\r]+/)
+  if (w[1] == "log_format" && w[2] == "tellbit") have_format = 1
+  if (sp >= 1 && stack[sp] == "http" && w[1] == "include" && w[2] ~ /conf\.d/) confd = 1
+  if (sp >= 1 && stack[sp] == "server" && (sp == 1 || stack[sp - 1] == "http")) {
+    if (w[1] == "server_name") for (j = 2; j <= m; j++) names[sp] = names[sp] " " w[j]
+    if (w[1] == "access_log") {
+      if (w[2] == "off") off[sp] = 1
+      else { own[sp] = 1; if (s ~ /tellbit/) tb[sp] = 1 }
+    }
+  }
+}
+function emit(    n, w, j, out, nm) {
+  n = split(trim(names[sp]), w, /[ \t]+/)
+  out = ""
+  for (j = 1; j <= n; j++) {
+    nm = tolower(w[j]); gsub(/"/, "", nm); sub(/^\./, "", nm)
+    if (nm == "" || nm == "_" || nm ~ /[*~$]/ || nm == "localhost") continue
+    out = out " " nm
+  }
+  out = trim(out)
+  printf "SERVER\t%s\t%d\t%d\t%d\t%s\n", (out == "" ? "-" : out), own[sp] + 0, off[sp] + 0, tb[sp] + 0, file
+}
+BEGIN { sp = 0; buf = "" }
+/^# configuration file / { file = $0; sub(/^# configuration file /, "", file); sub(/:$/, "", file); next }
+{
+  line = $0
+  sub(/(^|[ \t])#.*/, "", line)
+  n = length(line)
+  for (i = 1; i <= n; i++) {
+    c = substr(line, i, 1)
+    if (c == "{") {
+      hdr = trim(buf); buf = ""; sp++
+      split(hdr, hw, /[ \t]+/); stack[sp] = hw[1]
+      names[sp] = ""; own[sp] = 0; off[sp] = 0; tb[sp] = 0
+    } else if (c == "}") {
+      buf = ""
+      if (sp > 0) { if (stack[sp] == "server" && (sp == 1 || stack[sp - 1] == "http")) emit(); sp-- }
+    } else if (c == ";") { stmt(buf); buf = "" }
+    else buf = buf c
+  }
+  buf = buf " "
+}
+END { if (confd) print "CONFD"; if (have_format) print "FORMAT" }
+' "$TMP/nginx.txt" > "$TMP/parsed.txt"
+
+SITES=$(awk -F '\t' '$1 == "SERVER" && $2 != "-" { n = split($2, a, " "); for (i = 1; i <= n; i++) print a[i] }' "$TMP/parsed.txt" | sort -u | tr '\n' ' ')
+[ -n "$HOSTS" ] && SITES=$HOSTS
+SITES=$(echo $SITES)   # squeeze blanks
+CONFD=0; grep -q '^CONFD' "$TMP/parsed.txt" && CONFD=1
+HAVE_FORMAT=0; grep -q '^FORMAT' "$TMP/parsed.txt" && HAVE_FORMAT=1
+
+echo "Sites found (server_name): ${SITES:-none}"
+[ -n "$SITES" ] || echo "  none found: pass --hosts \"example.org www.example.org\""
+NEED=$(awk -F '\t' '$1 == "SERVER" && $3 == 1 && $5 == 0 { print "  " $2 "   (" $6 ")" }' "$TMP/parsed.txt")
+OFF=$(awk -F '\t' '$1 == "SERVER" && $3 == 0 && $4 == 1 { print "  " $2 "   (" $6 ")" }' "$TMP/parsed.txt")
+if [ -n "$NEED" ]; then
+  echo
+  echo "These server blocks have their own access_log; nginx does not inherit a second log into them. Add this line to each block:"
+  echo "    access_log $LOG tellbit;"
+  echo "$NEED"
+fi
+if [ -n "$OFF" ]; then
+  echo
+  echo "These server blocks have 'access_log off' (nothing is logged for them); add the line above if you want them scored:"
+  echo "$OFF"
+fi
+
+SNIP="log_format tellbit '\$host \$remote_addr - \$remote_user [\$time_local] \"\$request\" \$status \$body_bytes_sent '
+                   '\"\$http_referer\" \"\$http_user_agent\" rt=\$request_time urt=\$upstream_response_time';
+access_log $LOG tellbit;"
+echo
+echo "nginx (http level, e.g. /etc/nginx/conf.d/tellbit.conf):"
+echo "$SNIP" | sed 's/^/    /'
+[ "$HAVE_FORMAT" -eq 0 ] || echo "  (a log_format named tellbit already exists in your nginx configuration; --write-nginx will not add another)"
+
+CONF="# Written by tellbit-setup. See /usr/share/doc/tellbit or c/tellbit.conf in the source tree for all keys.
+TELLBIT_LOG=$LOG
+TELLBIT_FORMAT=$FORMAT
+TELLBIT_SERVER_NAMES=/etc/tellbit/server-names.txt
+TELLBIT_MAX_PATHS=3000
+TELLBIT_MAX_UNKNOWN_HOSTS=64
+TELLBIT_MAX_SESSIONS=100000
+TELLBIT_EXTRA_ARGS="
+echo
+echo "Would write: $CONFDIR/tellbit.conf and $CONFDIR/server-names.txt (${SITES:-no hosts})"
+
+backup_or_keep() { # $1 = file; returns 0 if it may be written
+  [ -e "$1" ] || return 0
+  if [ "$FORCE" -eq 1 ]; then cp -p "$1" "$1.bak-$(date +%Y%m%d%H%M%S)"; return 0; fi
+  echo "kept the existing $1 (use --force to replace it; the old file is saved first)"; return 1
+}
+
+if [ "$WRITE" -eq 1 ]; then
+  [ -n "$D" ] || [ "$(id -u)" -eq 0 ] || { echo "--write needs root" >&2; exit 2; }
+  [ -n "$SITES" ] || { echo "no sites: nothing to write (use --hosts)" >&2; exit 2; }
+  install -d -m 755 "$CONFDIR"
+  if backup_or_keep "$CONFDIR/tellbit.conf"; then printf '%s\n' "$CONF" > "$CONFDIR/tellbit.conf"; chmod 644 "$CONFDIR/tellbit.conf"; echo "written $CONFDIR/tellbit.conf"; fi
+  if backup_or_keep "$CONFDIR/server-names.txt"; then for h in $SITES; do echo "$h"; done > "$CONFDIR/server-names.txt"; chmod 644 "$CONFDIR/server-names.txt"; echo "written $CONFDIR/server-names.txt"; fi
+fi
+
+if [ "$WRITE_NGINX" -eq 1 ]; then
+  [ -n "$D" ] || [ "$(id -u)" -eq 0 ] || { echo "--write-nginx needs root" >&2; exit 2; }
+  NGFILE=$D/etc/nginx/conf.d/tellbit.conf
+  if [ "$HAVE_FORMAT" -eq 1 ]; then
+    echo "nginx: a log_format tellbit already exists; not writing $NGFILE"
+  elif [ "$CONFD" -eq 0 ]; then
+    echo "nginx: your configuration does not include conf.d/*.conf; put the lines above into the http block yourself"
+  elif ! backup_or_keep "$NGFILE"; then
+    :
+  else
+    install -d -m 755 "$(dirname "$NGFILE")"
+    printf '%s\n' "$SNIP" > "$NGFILE"; chmod 644 "$NGFILE"
+    if [ -z "$D" ] && command -v nginx >/dev/null 2>&1; then
+      if nginx -t > "$TMP/nginx-t.txt" 2>&1; then
+        echo "written $NGFILE; nginx -t is OK. Reload nginx: systemctl reload nginx"
+      else
+        rm -f "$NGFILE"; cat "$TMP/nginx-t.txt" >&2
+        echo "nginx -t failed: $NGFILE was removed again; add the lines above to the http block by hand" >&2; exit 1
+      fi
+    else
+      echo "written $NGFILE (not checked: nginx not run). Reload nginx after nginx -t"
+    fi
+  fi
+fi
+[ "$WRITE" -eq 1 ] || [ "$WRITE_NGINX" -eq 1 ] || echo "Nothing was changed. Add --write and --write-nginx to apply."
+exit 0

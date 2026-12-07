@@ -1,13 +1,11 @@
 # Example systemd unit for tinybotd (shadow mode). Adjust the paths and the log format.
 #
-# One-time setup on the server (as root):
-#   useradd --system --no-create-home --shell /usr/sbin/nologin --groups adm tinybot
-#   install -d /opt/tinybot /opt/tinybot/bin
-#   install -m 755 build/tinybotd /opt/tinybot/bin/tinybotd
-#   # copy model/ (tellbit-v1-k5.txt), path-table-v2.tsv (hashed; v1 with path strings is still read) and a server-names.txt (one host name
-#   # per line, e.g. example.org and www.example.org) to /opt/tinybot/ (model files in /opt/tinybot/model/)
-#   install -m 644 tinybotd.service /etc/systemd/system/tinybotd.service
-#   systemctl daemon-reload && systemctl enable --now tinybotd
+# Install on the server (as root, from the c/ directory after `make`):
+#   ./install-tinybotd.sh --model ../model/tellbit-v1-k5.txt --path-table ../model/path-table-v2.tsv
+#   tellbit-setup --write --write-nginx      # finds your sites, writes /etc/tellbit/, adds the nginx log
+#   systemctl reload nginx && systemctl enable --now tinybotd
+# The settings (log file, format, host names file, memory limits) are in /etc/tellbit/tellbit.conf: edit that
+# file and `systemctl restart tinybotd`; this unit does not need to be edited.
 #
 # `adm` can read the nginx logs on Debian (/var/log/nginx/*.log are root/www-data:adm 640).
 # The state lives in /var/lib/tinybot, the decisions in /var/log/tinybot/decisions.jsonl.
@@ -24,6 +22,11 @@ User=tinybot
 Group=tinybot
 SupplementaryGroups=adm
 
+# Defaults for optional keys; /etc/tellbit/tellbit.conf overrides them (TELLBIT_LOG is required there).
+Environment=TELLBIT_FORMAT=extended TELLBIT_SERVER_NAMES=/etc/tellbit/server-names.txt
+Environment=TELLBIT_MAX_PATHS=3000 TELLBIT_MAX_UNKNOWN_HOSTS=64 TELLBIT_MAX_SESSIONS=100000
+EnvironmentFile=/etc/tellbit/tellbit.conf
+
 # --replay-rotated: at start read access.log.N.gz ... access.log.1 and access.log from its start
 # (lines older than a loaded state are skipped), so host-local counters are warm after a restart.
 # Limits: the code defaults are 3000 paths per host, 256 unknown host groups, 200000 sessions.
@@ -31,19 +34,20 @@ SupplementaryGroups=adm
 # rotating hosts of unique paths and ~160 MB with 200000 open sessions, which does not fit into
 # MemoryMax=256M when both happen. 64 unknown host groups and 100000 sessions measured at
 # 122 MB / 90 MB, so both together stay under 256 MB; they are set explicitly here.
-# Optional, experimental (OPERATING.md section 8): add `--action-log /var/log/tinybot/action.log \` below to write
-# the client IPs of flag decisions for fail2ban. Off by default.
+# Optional, experimental (OPERATING.md section 8): add `TELLBIT_EXTRA_ARGS=--action-log /var/log/tinybot/action.log`
+# to /etc/tellbit/tellbit.conf to write the client IPs of flag decisions for fail2ban. Off by default.
 ExecStart=/opt/tinybot/bin/tinybotd \
-    --log /var/log/nginx/tellbit.log --format extended \
+    --log ${TELLBIT_LOG} --format ${TELLBIT_FORMAT} \
     --model /opt/tinybot/model/tellbit-v1-k5.txt \
     --path-table /opt/tinybot/model/path-table-v2.tsv \
-    --server-names /opt/tinybot/server-names.txt \
-    --k 5 --window-days 30 --max-paths 3000 --max-unknown-hosts 64 --max-sessions 100000 \
+    --server-names ${TELLBIT_SERVER_NAMES} \
+    --k 5 --window-days 30 --max-paths ${TELLBIT_MAX_PATHS} --max-unknown-hosts ${TELLBIT_MAX_UNKNOWN_HOSTS} \
+    --max-sessions ${TELLBIT_MAX_SESSIONS} \
     --flag-threshold 0.9579 --watch-threshold 0.3754 \
     --salt-file /var/lib/tinybot/salt \
     --state /var/lib/tinybot/state.bin --state-interval 300 \
     --out /var/log/tinybot/decisions.jsonl \
-    --replay-rotated --follow
+    --replay-rotated --follow $TELLBIT_EXTRA_ARGS
 
 # SIGTERM saves the state and exits; SIGHUP reopens the output file (logrotate postrotate).
 ExecReload=/bin/kill -HUP $MAINPID
