@@ -61,8 +61,32 @@ c/build/tinybotd --log /var/log/nginx/tellbit.log --format extended \
 
 `names.txt` lists your hostnames, one per line. See `c/OPERATING.md` for deployment details and `c/README.md` for the library and daemon reference.
 
-### Banning with fail2ban (experimental)
-The model does not ban anything by itself. For people who want to act on the flags, `tinybotd --action-log` writes the client IP of every `flag` decision to a separate local file, and `c/fail2ban/` has an example filter and a disabled jail. Run in shadow mode first and read the flags before enabling a ban, because sites that deliberately answer some crawlers with 403 produce flags for them (the filter skips `declared_bot=1` by default). See `c/OPERATING.md`, section 8.
+### Banning with fail2ban (experimental, optional)
+Tellbit never blocks anything by itself. If you want to act on the flags, fail2ban can ban the IP addresses of flagged sessions. Do it in two stages: **a dry run first** (fail2ban only logs the bans it would make), real bans after you have read them. Run the daemon in shadow mode for a few days before you start, so you know what the flags look like on your site.
+
+The package does not ship the fail2ban files; take them from the same release. On the server (Debian / Ubuntu, after the steps above):
+
+```bash
+sudo apt install fail2ban
+BASE=https://raw.githubusercontent.com/pimteam/tellbit/v1.1.0/c
+sudo curl -fL $BASE/fail2ban/tellbit.conf        -o /etc/fail2ban/filter.d/tellbit.conf
+sudo curl -fL $BASE/fail2ban/tellbit-jail.conf   -o /etc/fail2ban/jail.d/tellbit.local
+sudo curl -fL $BASE/tinybotd-action.logrotate    -o /etc/logrotate.d/tinybotd-action
+```
+
+1. **Write the action log** (client IP of every `flag` decision, mode 0600, only the flags): add this line to `/etc/tellbit/tellbit.conf`, then restart:
+
+   ```bash
+   echo 'TELLBIT_EXTRA_ARGS=--action-log /var/log/tinybot/action.log' | sudo tee -a /etc/tellbit/tellbit.conf
+   sudo systemctl restart tinybotd
+   ```
+
+2. **Check the filter** once the file has some lines (it appears at the first flag; give it some hours of traffic): `sudo fail2ban-regex /var/log/tinybot/action.log tellbit` must show matched lines.
+3. **Edit `/etc/fail2ban/jail.d/tellbit.local`** for the dry run: set `enabled = true`, remove the `#` before `action = dummy`, and put your own addresses (office, monitoring, payment providers) in `ignoreip` (remove the `#` there too). Leave `port = http,https` as it is: without it fail2ban would also ban SSH. Then `sudo fail2ban-client restart tellbit`.
+4. **Read the dry run**: `sudo grep '\[tellbit\]' /var/log/fail2ban.log` shows every ban that would have happened, nothing is blocked. Count them per day, look at the banned addresses in your access log, and ask yourself whether you would have banned them by hand. Sites that answer some crawlers with 403 on purpose produce flags for them; the filter skips clients that say they are bots (`declared_bot=1`).
+5. **Go live**: delete the `action = dummy` line and run `sudo fail2ban-client restart tellbit` (`reload` is not enough, on fail2ban 1.0.2 it leaves the jail without an action). Check `sudo fail2ban-client get tellbit actions`, `sudo iptables -S INPUT` (the jump to `f2b-tellbit` must only be for ports 80 and 443) and `sudo fail2ban-client status tellbit`. A ban lasts one day (`bantime`); `sudo fail2ban-client set tellbit unbanip ADDRESS` lifts one.
+
+`$remote_addr` in the nginx log must be the real client address: behind a CDN or a reverse proxy without the realip module every flag would ban the proxy. Details and background: `c/OPERATING.md`, section 8.
 
 ## Repository layout
 
