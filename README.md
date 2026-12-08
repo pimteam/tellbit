@@ -6,6 +6,29 @@ Tellbit spots vulnerability scanners and brute-force bots from their **first fiv
 
 Read `MODEL_CARD.md` before wiring the scores into anything automated. It covers the training data, benchmarks, and known blind spots (notably, the model cannot tell a scanner apart from a legitimate client that your site intentionally answers with 403).
 
+## Try it in 10 seconds
+
+**In the browser:** the [live demo on Hugging Face](https://huggingface.co/spaces/kibokolabs/tellbit-demo) runs the real C library (`libtinybot`, compiled to WebAssembly) on log lines you paste, or on four ready examples: a WordPress scanner, a brute-force login, a normal visitor, and Bingbot blocked by site policy. It runs in your browser, so what you paste never leaves your machine.
+
+**On your machine:** with a C compiler, `make` and `python3`, from the repository root:
+
+```bash
+make demo
+```
+
+It builds `tinybotd`, runs it on a deterministic synthetic log and prints a summary (the numbers depend on your CPU):
+
+```text
+Tellbit demo: tinybotd (C) on a synthetic nginx log, no Python in the scoring path
+log lines:   14010
+decisions:   1287 sessions with 5+ requests   flag 438   watch 215   none 634
+elapsed:     101 ms   (138712 lines/sec)
+(the synthetic log is made of about 30% bot sessions by construction: these shares are not real-world rates)
+sample decisions (no IP, user agent or path is ever written):
+{"time":1767225734,"start":1767225662,"k":5,"host":"example.org","log":"synthetic.log","offset":564,"session":"c12e6e197761344aadf5759bbe6629bc","actor":"f61b11ebfc1c16d05e97fde908ae629b","declared_bot":0,"score":0.981073,"level":"flag"}
+{"time":1767225842,"start":1767225800,"k":5,"host":"example.org","log":"synthetic.log","offset":2836,"session":"0465edf6dbcec0574f96a544020430b2","actor":"1f39f4dc33e816a99cb59c44a2116d7b","declared_bot":0,"score":0.311048,"level":"none"}
+```
+
 ## Quick start
 
 ### Debian / Ubuntu (amd64 or arm64): the package
@@ -97,6 +120,8 @@ sudo curl -fL $BASE/tinybotd-action.logrotate    -o /etc/logrotate.d/tinybotd-ac
 | `stream/` | Python reference extractor (`tinybot_stream.py`, the spec for the C code), ctypes binding, tests, `make_synthetic_log.py`, `golden_public_v1.py` |
 | `testdata/` | Expected decisions for the synthetic log |
 | `huggingface/` | Hugging Face model card with YAML front matter (see `UPLOAD.txt`) |
+| `scripts/`, `Makefile` | `make demo`: 10-second local demo on the synthetic log |
+| `space/` | The static Hugging Face Space: `libtinybot` compiled to WebAssembly (`space/build.sh`) plus a one-page UI |
 
 ## Tests
 

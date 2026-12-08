@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tellbit demo</title>
+<style>
+  :root { --fg:#1b1f24; --muted:#59636e; --line:#d0d7de; --bg:#fff; --soft:#f6f8fa; --flag:#b42318; --watch:#b54708; --none:#1a7f37; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif; color:var(--fg); background:var(--bg); }
+  main { max-width:900px; margin:0 auto; padding:24px 16px 48px; }
+  h1 { font-size:24px; margin:0 0 4px; } h2 { font-size:16px; margin:28px 0 8px; }
+  p { margin:6px 0; } .muted { color:var(--muted); font-size:14px; }
+  code, pre, textarea { font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
+  textarea { width:100%; height:200px; padding:8px; border:1px solid var(--line); border-radius:6px; resize:vertical; white-space:pre; overflow:auto; }
+  button { font:inherit; padding:6px 12px; border:1px solid var(--line); border-radius:6px; background:var(--soft); cursor:pointer; color:var(--fg); }
+  button:hover { border-color:#8c959f; } button.primary { background:#1f2328; color:#fff; border-color:#1f2328; }
+  button:disabled { opacity:.5; cursor:default; }
+  .row { display:flex; flex-wrap:wrap; gap:8px; margin:8px 0; align-items:center; }
+  .card { border:1px solid var(--line); border-radius:8px; padding:12px; margin:10px 0; }
+  .badge { display:inline-block; padding:2px 10px; border-radius:12px; color:#fff; font-weight:600; letter-spacing:.04em; }
+  .flag { background:var(--flag); } .watch { background:var(--watch); } .none { background:var(--none); }
+  .bar { position:relative; height:12px; border-radius:6px; margin:16px 0 22px; background:linear-gradient(90deg,#d1f0d9 0 37.54%,#fde7c3 37.54% 95.79%,#f9c9c4 95.79% 100%); }
+  .dot { position:absolute; top:-3px; width:4px; height:18px; background:#1f2328; border-radius:2px; transform:translateX(-2px); }
+  .tick { position:absolute; top:16px; font-size:11px; color:var(--muted); transform:translateX(-50%); white-space:nowrap; }
+  .callout { background:#fff8c5; border:1px solid #d4a72c; border-radius:6px; padding:8px 10px; margin:8px 0; font-size:14px; }
+  .err { background:#ffebe9; border:1px solid #ff8182; border-radius:6px; padding:8px 10px; margin:8px 0; }
+  pre { background:var(--soft); border:1px solid var(--line); border-radius:6px; padding:8px; margin:8px 0; overflow:auto; white-space:pre-wrap; word-break:break-all; }
+  footer { margin-top:32px; padding-top:12px; border-top:1px solid var(--line); font-size:14px; }
+  a { color:#0969da; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Tellbit demo</h1>
+  <p class="muted">The real Tellbit C library (<code>libtinybot</code>, compiled to WebAssembly) decides about a session from its <b>first five requests</b>. It runs <b>in your browser</b>: what you paste never leaves your machine. Pick an example or paste your own nginx lines.</p>
+
+  <div class="row" id="presets"></div>
+  <textarea id="log" spellcheck="false" placeholder="host ip - - [08/Dec/2026:10:00:00 +0000] &quot;GET /path HTTP/1.1&quot; 200 1234 &quot;-&quot; &quot;user agent&quot; rt=0.004 urt=0.004"></textarea>
+  <div class="row"><button class="primary" id="score" disabled>Score</button><span class="muted" id="hint">Loading the model…</span></div>
+  <p class="muted" id="presetnote"></p>
+
+  <div id="out"></div>
+
+  <h2>Speed</h2>
+  <div class="row"><button id="bench" disabled>Run synthetic benchmark</button></div>
+  <div id="benchout"></div>
+
+  <h2>What this demo does</h2>
+  <p class="muted">Before your lines, the demo replays 14,010 synthetic requests for <code>example.org</code> (shifted to the date of your lines) so that the host's counters are warm, as on a server that has been running for a few days. Hosts other than <code>example.org</code>, <code>www.example.org</code> and <code>example.com</code> start cold: ordinary visitors then score higher (model card, limitation 6). The scores are the same as those of the native <code>tinybotd</code> daemon; the demo shows the decision (time, host, <code>declared_bot</code>, score, level) and never an IP address, user agent or path. A score is evidence about the first five requests, not a verdict.</p>
+
+  <footer>
+    <a href="https://github.com/pimteam/tellbit">GitHub</a> ·
+    <a href="https://huggingface.co/kibokolabs/tellbit">Model card</a> · Apache-2.0
+  </footer>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const FLAG = 0.9579, WATCH = 0.3754, MAX_LINES = 500, MAX_BYTES = 100000, LINE_BUF = 16384, SPAN = 3 * 86400;
+const MON = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+const STAMP = /\[(\d{2})\/([A-Za-z]{3})\/(\d{4}):(\d{2}):(\d{2}):(\d{2}) ([+-])(\d{2})(\d{2})\]/;
+const NAMES = ["example.org", "www.example.org", "example.com"];
+const enc = new TextEncoder(), dec = new TextDecoder();
+let x, presets = [], warm = [], warmParts = [], ptrs = {}, lineBuf;
+
+function epoch(m) {
+  const off = (m[7] === "-" ? -1 : 1) * (+m[8] * 3600 + +m[9] * 60);
+  return Date.UTC(+m[3], MON.indexOf(m[2]), +m[1], +m[4], +m[5], +m[6]) / 1000 - off;
+}
+function stamp(e) {
+  const d = new Date(e * 1000), p = (n) => String(n).padStart(2, "0");
+  return `[${p(d.getUTCDate())}/${MON[d.getUTCMonth()]}/${d.getUTCFullYear()}:${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())} +0000]`;
+}
+function put(bytes) {
+  const p = x.tw_alloc(bytes.length + 1);
+  new Uint8Array(x.memory.buffer, p, bytes.length).set(bytes);
+  return [p, bytes.length];
+}
+function cstr(p) {
+  const m = new Uint8Array(x.memory.buffer); let e = p; while (m[e]) e++;
+  return dec.decode(m.subarray(p, e));
+}
+function init() {
+  const r = x.tw_init(...ptrs.model, ...ptrs.table, ...ptrs.names);
+  if (r < 0) throw new Error("model load failed (" + r + ")");
+}
+function feed(s) {
+  const r = enc.encodeInto(s, new Uint8Array(x.memory.buffer, lineBuf, LINE_BUF));
+  if (r.read !== s.length) throw new Error("a line is longer than " + LINE_BUF + " bytes");
+  return x.tw_observe(lineBuf, r.written);
+}
+function level(score) { return score >= FLAG ? "flag" : score >= WATCH ? "watch" : "none"; }
+
+async function load() {
+  const get = async (u, t) => { const r = await fetch(u); if (!r.ok) throw new Error(u + ": HTTP " + r.status); return t === "bin" ? new Uint8Array(await r.arrayBuffer()) : t === "json" ? r.json() : r.text(); };
+  const [wasmBytes, model, table, synth, pre] = await Promise.all([
+    get("tellbit.wasm", "bin"), get("tellbit-v1-k5.txt", "bin"), get("path-table-v2.tsv", "bin"), get("synthetic.log", "text"), get("presets.json", "json")]);
+  const inst = await WebAssembly.instantiate(wasmBytes, {});
+  x = inst.instance.exports; x._initialize();
+  ptrs.model = put(model); ptrs.table = put(table); ptrs.names = put(enc.encode(NAMES.join("\n") + "\n"));
+  lineBuf = x.tw_alloc(LINE_BUF);
+  warm = synth.trim().split("\n"); presets = pre;
+  // split every warm-up line once around its timestamp, so that shifting the dates later is cheap
+  warmParts = warm.map((l) => { const m = l.match(STAMP); return [l.slice(0, m.index), epoch(m), l.slice(m.index + m[0].length)]; });
+}
+
+function card(d) {
+  const bot = d.declared_bot === 1 && d.level !== "none";
+  return `<div class="card">
+    <span class="badge ${d.level}">${d.level.toUpperCase()}</span> <b>score ${d.score.toFixed(6)}</b>
+    <span class="muted"> · host ${esc(d.host)} · declared bot: ${d.declared_bot === 1 ? "yes" : "no"}</span>
+    <div class="bar"><div class="dot" style="left:${Math.max(0, Math.min(1, d.score)) * 100}%"></div>
+      <div class="tick" style="left:${WATCH * 100}%">watch ${WATCH}</div>
+      <div class="tick" style="left:${FLAG * 100}%">flag ${FLAG}</div></div>
+    ${bot ? `<div class="callout"><b>Site-policy trap.</b> This client says it is a bot or crawler and was answered with 403. Sites that block some crawlers on purpose produce flags for them, because 403 answers look like scanner traffic to the model. Check <code>declared_bot</code> before you act on a flag (model card, limitation 1).</div>` : ""}
+  </div>`;
+}
+
+function scoreText(raw) {
+  if (new TextEncoder().encode(raw).length > MAX_BYTES) throw new Error("at most 100 KB");
+  const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (!lines.length) throw new Error("paste at least five log lines of one visitor");
+  if (lines.length > MAX_LINES) throw new Error("at most " + MAX_LINES + " lines");
+  const rows = lines.map((l) => { const m = l.match(STAMP); return [m ? epoch(m) : null, l]; });
+  const bad = rows.filter((r) => r[0] === null).length;
+  if (bad) throw new Error(bad + " line(s) have no [dd/Mon/yyyy:HH:MM:SS +0000] timestamp: this demo reads the nginx 'extended' format (see the examples)");
+  rows.sort((a, b) => a[0] - b[0]);
+  const first = rows[0][0];
+  const hosts = [...new Set(rows.map((r) => r[1].split(" ", 1)[0]))];
+  const delta = (first - SPAN - 3600) - warmParts[0][1];
+  const t0 = performance.now();
+  init();
+  for (const [pre, e, post] of warmParts) feed(pre + stamp(e + delta) + post);
+  const out = []; let unparsable = 0;
+  for (const [, l] of rows) {
+    const r = feed(l);
+    if (r < 0) unparsable++;
+    else if (r === 1) { const s = x.tw_score(); out.push({time: x.tw_time(), k: 5, host: cstr(x.tw_host()), declared_bot: x.tw_declared_bot(), score: s, level: level(s)}); }
+  }
+  const ms = performance.now() - t0;
+  return {decisions: out.slice(0, 50), unparsable, ms, yours: lines.length, cold: hosts.filter((h) => !NAMES.includes(h))};
+}
+
+function score() {
+  $("out").innerHTML = "";
+  try {
+    const r = scoreText($("log").value);
+    let h = "";
+    if (r.unparsable) h += `<div class="callout">${r.unparsable} line(s) could not be parsed. This demo reads the nginx <code>extended</code> format: <code>host ip - - [time] "request" status bytes "referer" "user agent" rt=… urt=…</code> (see the examples).</div>`;
+    if (!r.decisions.length && !r.unparsable) h += `<div class="callout">No session reached five requests. Paste five or more requests with the same IP and user agent.</div>`;
+    h += r.decisions.map(card).join("");
+    if (r.cold.length) h += `<div class="callout">Host ${r.cold.map(esc).join(", ")} has no history here (cold start): ordinary visitors score higher than they would on a warmed-up server.</div>`;
+    const raw = r.decisions.map((d) => JSON.stringify(d)).join("\n");
+    h += `<p class="muted">Decision (host and score only: no IP, user agent or path):</p><pre>${esc(raw || "(no decision)")}</pre>`;
+    h += `<p class="muted">WebAssembly in this browser: model load, ${warm.length.toLocaleString()} warm-up lines and your ${r.yours} lines in ${r.ms.toFixed(0)} ms.</p>`;
+    $("out").innerHTML = h;
+  } catch (e) { $("out").innerHTML = `<div class="err">${esc(e.message)}</div>`; }
+}
+
+function bench() {
+  const runs = [];
+  let levels;
+  for (let i = 0; i < 3; i++) {
+    init();
+    levels = {flag: 0, watch: 0, none: 0}; let n = 0;
+    const t0 = performance.now();
+    for (const l of warm) if (feed(l) === 1) { levels[level(x.tw_score())]++; n++; }
+    runs.push(performance.now() - t0); levels.n = n;
+  }
+  const ms = [...runs].sort((a, b) => a - b)[1];
+  $("benchout").innerHTML = `<div class="card"><b>${warm.length.toLocaleString()} lines in ${ms.toFixed(0)} ms</b> (median of 3: ${runs.map((v) => v.toFixed(0)).join(", ")} ms) · <b>${Math.round(warm.length / (ms / 1000)).toLocaleString()} lines/sec</b><br>
+    <span class="muted">${levels.n.toLocaleString()} sessions: flag ${levels.flag}, watch ${levels.watch}, none ${levels.none}. The synthetic log has about 30% bot sessions by construction. This is WebAssembly in your browser on one thread (model load not included); the native daemon is faster: <code>make demo</code> in the repository.</span></div>`;
+}
+
+(async function main() {
+  try {
+    await load();
+    $("presets").innerHTML = presets.map((p, i) => `<button data-i="${i}">${esc(p.title)}</button>`).join("");
+    $("presets").addEventListener("click", (ev) => {
+      const b = ev.target.closest("button"); if (!b) return;
+      const p = presets[+b.dataset.i];
+      $("log").value = p.log; $("presetnote").textContent = p.note; score();
+    });
+    $("score").onclick = score; $("bench").onclick = bench;
+    $("score").disabled = false; $("bench").disabled = false;
+    $("hint").textContent = "5 or more requests of one visitor (same IP and user agent), at most 500 lines / 100 KB.";
+  } catch (e) { $("hint").innerHTML = `<span class="err">Could not load the demo: ${esc(e.message)}</span>`; }
+})();
+</script>
+</body>
+</html>
