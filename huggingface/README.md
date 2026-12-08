@@ -89,12 +89,13 @@ A single WordPress site with member logins behind nginx and a FastCGI cache, eva
 - **Misses:** brute-force logins are the weakest class (77.4% recall at the calibrated 0.1% point with whole-window host counters, scanners 93.4%).
 - **Unlabeled flags reviewed by hand.** Over the same period a shadow run flagged 1,339 sessions; 593 (44%) had no label (the rules neither call them good nor bad). A manual look at 40 of them (a small sample, not a precision estimate) found no ordinary-visitor behavior: 18 repeated login-attempt chains, 9 probes for web shells, 6 repeated batch-API POST sequences, 2 favicon scans, and 5 unclear crawler-like sessions. These sessions are therefore likely bot traffic that the v6 labels do not cover, which means the real precision of `flag` on this site is probably higher than the table suggests.
 - **Shadow versus offline.** The daemon's decisions matched the offline sessions 100% by (time, byte offset); the shadow score equalled the offline decision-time score at the same level for 99.3% of sessions.
+- **Shadow run, 14.6 days.** From 24 November to 8 December the daemon wrote 102,618 decisions on this server: 1.49% `flag` and 3.33% `watch`. Three days with unusually high traffic (5 to 20 times the usual number of sessions, almost all low scores) pull the average down; on the other 12 days the shares are 3.96% `flag` and 8.15% `watch`, and single scanners that rotate user agents push single days to about 9%. These are workload shares on this site, not precision: there are no labels for them.
 
 ## 6. Speed and memory (C implementation)
 
 - **Numerical parity:** On each architecture (`x86_64` and `aarch64`, tested separately) the C runtime produces floats bit-identical to the Python reference (0 differences on golden tests; fuzzing and ASan/UBSan clean). Between the two architectures the scores can differ in the last bits (see Section 9).
 - **Throughput:** ~430-470k log lines/s on `x86_64` and ~620-640k lines/s on `aarch64` (single-threaded). Replaying 30 days of traffic across 53 sites takes ~8 seconds.
-- **Memory footprint:** ~45 MB RSS at the default 3,000 paths/host cap (~30 MB in production shadow mode). Hard limits bound paths per host, unknown host groups, and open sessions; allocation failures are counted and never abort the process. Worst measured synthetic floods (one process each): 269 MB with 300 rotating hosts of unique paths at the code defaults (256 unknown host groups), 166 MB with 200,000 open sessions; with the limits of the example systemd unit (64 unknown host groups, 100,000 sessions) 122 MB and 90 MB.
+- **Memory footprint:** ~45 MB RSS at the default 3,000 paths/host cap (about 10 MB RSS measured in production shadow mode on a single-host server after two weeks; `systemctl status` shows a larger figure because it also counts the page cache of the log files). Hard limits bound paths per host, unknown host groups, and open sessions; allocation failures are counted and never abort the process. Worst measured synthetic floods (one process each): 269 MB with 300 rotating hosts of unique paths at the code defaults (256 unknown host groups), 166 MB with 200,000 open sessions; with the limits of the example systemd unit (64 unknown host groups, 100,000 sessions) 122 MB and 90 MB.
 
 ## 7. Limitations
 
@@ -111,7 +112,7 @@ Read these carefully before deploying Tellbit:
 9. **Adaptive adversaries.** The model has not been evaluated against attackers who actively tailor their traffic to evade it.
 
 ### Pending evidence
-The current release has not yet completed a full 14-day shadow run (the shadow figures in Limitation 1 reflect the first two days; the Server C comparison in Section 5 replays one snapshot offline), a large-scale manual precision audit, or validation on non-WordPress stacks and third-party operators.
+The current release has completed a 14-day shadow run on one server (Server C, Section 5), which measures workload, memory and stability but not precision; the shares of declared bots in Limitation 1 still come from the first two days. A large-scale manual precision audit and validation on non-WordPress stacks and third-party operators are still missing.
 
 ## 8. Privacy
 
